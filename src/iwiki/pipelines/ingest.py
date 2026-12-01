@@ -44,13 +44,13 @@ from iwiki.context import ApprovalDecision, BudgetTracker, User, WikiContext
 from iwiki.db.embed import build_embedder
 from iwiki.db.index import DerivedDB
 from iwiki.indexmd import rebuild_index
-from iwiki.markdown import MarkdownError, parse_source_ref
+from iwiki.markdown import MarkdownError, parse_source_ref, split_sections
 from iwiki.models import IngestPlan, ProposedLink, ProposedPage, RunRecord
 from iwiki.normalize import NormalizeResult, normalize_source, normalize_url
 from iwiki.normalize.manifest import SourceRecord
 from iwiki.paths import PathViolation, relative_to_root
 from iwiki.pipelines.plan_parser import parse_research_record
-from iwiki.repo import WikiRepo
+from iwiki.repo import Page, WikiRepo
 
 __all__ = ["IngestOutcome", "IngestPipeline", "PageResult", "ingest_source"]
 
@@ -847,6 +847,7 @@ class IngestPipeline:
         budget = self.config.normalize.inline_source_chars
         if text is not None and len(text) <= budget:
             numbered = _with_line_numbers(text)
+            existing = self._existing_pages_block(normalized)
             lines.extend(
                 [
                     "",
@@ -860,7 +861,11 @@ class IngestPipeline:
                     "格式 `" + normalized.raw_rel + "#L<起>-L<止>`。",
                     "",
                     "**不需要再调用 `read_raw`** —— 全文都在上面了。",
-                    "先 `read_index` 看库里已有什么,再查相关既有页面,然后写调研记录。",
+                    "",
+                    *([existing] if existing else []),
+                    "",
+                    "先看上面的既有页面,逐个判断是否需要 update;再 `read_index` 确认库里其它页面;"
+                    "然后写调研记录。",
                 ]
             )
         else:
@@ -875,6 +880,76 @@ class IngestPipeline:
                 ]
             )
         return "\n".join(lines)
+
+    def _related_pages(self, normalized: NormalizeResult, *, limit: int = 8) -> list[Page]:
+        """Existing pages a new source is likely to change. Deterministic, no model.
+
+        The analyst could only decide whether a page should be *updated* if it
+        could see that page. Left to search for itself, it mostly did not, so
+        every source became new pages. Candidates are gathered here from three
+        signals: full-text hits on the source's title and opening terms, pages
+        whose title or alias appears in the source text, and pages already
+        linked from the source's own neighbourhood.
+        """
+        text = self._source_text(normalized) or ""
+        if not text.strip():
+            return []
+
+        scores: dict[str, float] = {}
+
+        # (a) Known titles and aliases named in the source text.
+        lowered = text.casefold()
+        for slug in self.repo.list_slugs():
+            page = self.repo.try_read_page(slug)
+            if page is None:
+                continue
+            names = [page.title, *map(str, page.frontmatter.aliases)]
+            hits = sum(
+                1 for name in names if name and len(name) >= 2 and name.casefold() in lowered
+            )
+            if hits:
+                scores[slug] = scores.get(slug, 0.0) + 2.0 * hits
+
+        # (b) Full-text search on the source's title and first heading.
+        probe = (normalized.record.title or "").strip()
+        if probe:
+            for hit in self.db.search_fts(probe, limit=limit):
+                scores[hit.slug] = scores.get(hit.slug, 0.0) + 1.0
+
+        ranked = sorted(scores.items(), key=lambda item: item[1], reverse=True)
+        pages: list[Page] = []
+        for slug, _ in ranked[:limit]:
+            page = self.repo.try_read_page(slug)
+            if page is not None and not slug.startswith("source/"):
+                pages.append(page)
+        return pages
+
+    def _existing_pages_block(self, normalized: NormalizeResult) -> str:
+        """Render related existing pages in full, so update judgements are possible."""
+        related = self._related_pages(normalized)
+        if not related:
+            return ""
+        blocks = []
+        budget = 24_000
+        for page in related:
+            body = page.body.strip()
+            if len(body) > budget:
+                body = body[:budget] + "\n…(截断)"
+            budget -= min(len(body), budget)
+            sections = [section.title for section in split_sections(page.body)]
+            blocks.append(
+                f"### 既有页面:`{page.slug}`\n"
+                f"小节:{', '.join(sections) or '(无小节)'}\n\n"
+                f"<existing_page slug=\"{page.slug}\">\n{body}\n</existing_page>"
+            )
+            if budget <= 0:
+                break
+        return (
+            "## 库中已有的相关页面(已为你取好全文)\n\n"
+            "下面是与本源最可能相关的既有页面。对每一个,判断本源是否**提供了它缺少的内容**;"
+            "如果是,在调研记录里提 `update` 并写明 `target_sections`。\n\n"
+            + "\n\n".join(blocks)
+        )
 
     def _source_text(self, normalized: NormalizeResult) -> str | None:
         try:
