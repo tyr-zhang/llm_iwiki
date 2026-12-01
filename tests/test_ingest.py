@@ -672,3 +672,35 @@ async def test_a_differently_named_source_page_is_normalized(
 
     assert outcome.plan.source_slug == "source/incremental"
     assert not seeded.page_exists("source/some-other-name")
+
+
+async def test_short_source_is_handed_to_the_analyst_whole(config, seeded, db, source) -> None:
+    """Fetching a known file is deterministic work, so code does it.
+
+    Measured: when the analyst had to fetch the text itself, an ingest of a
+    429-line paper took 18 tool calls and over fifteen minutes, because every
+    result joined the conversation and slowed each later turn.
+    """
+    provider = _provider(_two_page_script())
+    pipeline = IngestPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+    await pipeline.run(source, approval=AutoApproveGate())
+
+    task = str(provider.model("hy4").calls[0]["input"])
+    assert "源的全文" in task
+    assert "增量索引把重建成本" in task, "the source text itself must be present"
+    assert "   1 |" in task, "lines must be numbered so anchors are copied, not counted"
+    assert "不需要再调用" in task
+
+
+async def test_long_source_falls_back_to_ranged_reads(config, seeded, db) -> None:
+    """Above the threshold, inlining would blow the context window."""
+    config.normalize.inline_source_chars = 50
+    write_raw(seeded, "docs/incremental.md", NEW_SOURCE)
+    provider = _provider(_two_page_script())
+    pipeline = IngestPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+    await pipeline.run("raw/docs/incremental.md", approval=AutoApproveGate())
+
+    task = str(provider.model("hy4").calls[0]["input"])
+    assert "源的全文" not in task
+    assert "read_raw" in task
+    assert "不要反复读同一段" in task

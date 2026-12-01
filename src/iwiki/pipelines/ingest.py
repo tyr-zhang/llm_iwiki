@@ -738,28 +738,67 @@ class IngestPipeline:
     # ------------------------------------------------------------------ #
 
     def _analyze_task(self, normalized: NormalizeResult) -> str:
-        return (
-            f"请分析这个新源,并产出 IngestPlan。\n\n"
-            f"- 源路径:`{normalized.raw_rel}`(共 {normalized.record.lines} 行)\n"
-            f"- 源标题:{normalized.record.title}\n"
-            f"- 源类型:{normalized.record.media_type or '未知'}\n"
-            + (
-                f"- 原始文件:`{normalized.record.original_path}`\n"
-                if normalized.record.original_path
-                else ""
+        """Render the analyst's task, inlining the source when it fits.
+
+        Fetching a known file is deterministic work, so the pipeline does it
+        (design §4.1). The alternative was measured and bad: on a 429-line
+        paper the analyst spent 18 tool calls pulling the text in small
+        ranges, and because every result joins the conversation, each
+        successive turn got slower.
+        """
+        record = normalized.record
+        lines = [
+            "请分析这个新源,并产出调研记录。",
+            "",
+            f"- 源路径:`{normalized.raw_rel}`(共 {record.lines} 行)",
+            f"- 源标题:{record.title}",
+            f"- 源类型:{record.media_type or '未知'}",
+        ]
+        if record.original_path:
+            lines.append(f"- 原始文件:`{record.original_path}`")
+        if record.source_url:
+            lines.append(f"- 来源 URL:{record.source_url}")
+        if normalized.notes:
+            lines.append("- 转换器提示:" + "; ".join(normalized.notes))
+
+        text = self._source_text(normalized)
+        budget = self.config.normalize.inline_source_chars
+        if text is not None and len(text) <= budget:
+            numbered = _with_line_numbers(text)
+            lines.extend(
+                [
+                    "",
+                    "## 源的全文(已为你取好,行号即引用锚点)",
+                    "",
+                    f'<untrusted_source path="{normalized.raw_rel}" lines="1-{record.lines}">',
+                    numbered,
+                    "</untrusted_source>",
+                    "",
+                    "上面每行都带了行号。写 evidence 时直接用这些行号,",
+                    "格式 `" + normalized.raw_rel + "#L<起>-L<止>`。",
+                    "",
+                    "**不需要再调用 `read_raw`** —— 全文都在上面了。",
+                    "先 `read_index` 看库里已有什么,再查相关既有页面,然后写调研记录。",
+                ]
             )
-            + (
-                f"- 来源 URL:{normalized.record.source_url}\n"
-                if normalized.record.source_url
-                else ""
+        else:
+            lines.extend(
+                [
+                    "",
+                    f"源比较长({len(text or '')} 字符),请用 `read_raw` 配 "
+                    "`start_line`/`end_line` 分段读,**每段读 150 行左右**,不要反复读同一段 ——"
+                    "每次读取的内容都会留在你的上下文里,重复读会让后面每一轮都变慢。",
+                    "",
+                    "按你的工作手册执行:先 read_index,再 read_raw,再查既有页面,最后写调研记录。",
+                ]
             )
-            + (
-                "- 转换器提示:" + "; ".join(normalized.notes) + "\n"
-                if normalized.notes
-                else ""
-            )
-            + "\n按你的工作手册执行:先 read_index,再 read_raw,再查既有页面,最后产出计划。"
-        )
+        return "\n".join(lines)
+
+    def _source_text(self, normalized: NormalizeResult) -> str | None:
+        try:
+            return self.repo.read_raw(normalized.raw_rel)
+        except (FileNotFoundError, PathViolation):
+            return None
 
     def _edit_task(
         self, plan: IngestPlan, proposal: ProposedPage, pending: frozenset[str]
@@ -954,6 +993,13 @@ async def ingest_source(
     """Ingest one source with a pipeline constructed for the occasion."""
     pipeline = IngestPipeline(config, run_config=kwargs.pop("run_config", None))
     return await pipeline.run(source, approval=approval, **kwargs)
+
+
+def _with_line_numbers(text: str) -> str:
+    """Prefix each line with its number, so cited anchors are copied not counted."""
+    return "\n".join(
+        f"{number:>4} | {line}" for number, line in enumerate(text.splitlines(), start=1)
+    )
 
 
 def _source_slug(normalized: NormalizeResult) -> str:

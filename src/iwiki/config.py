@@ -161,6 +161,17 @@ class NormalizeConfig(BaseModel):
     max_source_mb: float = 64.0
     fetch_timeout_s: float = 30.0
 
+    inline_source_chars: int = 48_000
+    """Hand the analyst the whole source when it is no larger than this.
+
+    Measured: on a 429-line paper the analyst made 18 tool calls fetching the
+    text in small ranges. Each result joins the conversation, so by the last
+    call the context was large and every turn slow — one ingest took over
+    fifteen minutes. The pipeline already knows the file; reading it is
+    deterministic work that belongs in code (design §4.1). Above this size the
+    analyst reads in ranges as before, because the alternative is blowing the
+    context window."""
+
 
 @dataclass(frozen=True)
 class RepoLayout:
@@ -454,4 +465,8 @@ backend = "none"
 pdf_backend   = "pymupdf4llm"
 html_backend  = "trafilatura"
 max_source_mb = 64.0
+
+# Sources at or below this many characters are handed to the analyst whole,
+# instead of making it fetch the text in ranges one tool call at a time.
+inline_source_chars = 48000
 '''
