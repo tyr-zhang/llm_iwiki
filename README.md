@@ -209,7 +209,7 @@ uv run ruff check src tests
 uv run pytest -m live      # 走真实网关的用例,默认跳过
 ```
 
-273 个测试,全部离线运行。关键在 `FakeModelProvider`:
+328 个测试,全部离线运行。关键在 `FakeModelProvider`:
 它让 ingest / query / lint 三条流水线、五道 guardrail、审批分级、git 流程
 全部可在零 token、零网络下断言 —— 这也正是验证"确定性编排"这一核心工程判断的唯一手段。
 如果编排暗中依赖模型决定下一步,这些测试一个都过不去。
