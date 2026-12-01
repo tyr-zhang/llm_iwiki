@@ -7,6 +7,7 @@ import threading
 import time
 
 import pytest
+
 from helpers import write_page, write_raw
 from iwiki.indexmd import parse_index, rebuild_index, summarize_page
 from iwiki.prompts import load_schema_prompt, render_includes
@@ -211,10 +212,8 @@ def test_runtime_facts_are_appended_not_embedded(config) -> None:
 
 def test_lock_is_exclusive(config) -> None:
     lock = RepoLock(config)
-    with lock.held():
-        with pytest.raises(LockTimeout):
-            with RepoLock(config).held(timeout_s=0.2):
-                pass
+    with lock.held(), pytest.raises(LockTimeout), RepoLock(config).held(timeout_s=0.2):
+        pass
 
 
 def test_lock_is_released_after_use(config) -> None:
