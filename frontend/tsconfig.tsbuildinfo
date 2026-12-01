@@ -1,1 +1,0 @@
-{"root":["./src/app.tsx","./src/api.ts","./src/main.tsx","./src/components/markdown.tsx","./src/views/chatpane.tsx","./src/views/costtraceview.tsx","./src/views/graphview.tsx","./src/views/inboxlintview.tsx","./src/views/ingestview.tsx","./src/views/pageview.tsx"],"version":"5.9.3"}

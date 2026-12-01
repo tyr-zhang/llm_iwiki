@@ -30,3 +30,6 @@ src/iwiki/web/static/
 # OS / editor
 .DS_Store
 *.swp
+
+# TypeScript incremental build cache
+*.tsbuildinfo
