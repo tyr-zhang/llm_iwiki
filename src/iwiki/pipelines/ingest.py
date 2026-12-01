@@ -695,6 +695,18 @@ class IngestPipeline:
                 continue  # already implied by the body wikilink
             if link.src not in context.touched:
                 continue
+            # The target must exist. This step runs *after* the per-page
+            # verification, so it is the one door the guardrail cannot see
+            # through: an unchecked plan edge would put a dead link straight
+            # into frontmatter. Reachable whenever a page is rejected or a
+            # human declines part of a plan, both of which leave edges whose
+            # endpoint never got written.
+            if not self.repo.page_exists(link.dst) and not self.db.resolve_alias(link.dst):
+                context.note(
+                    f"dropped planned {link.kind} edge {link.src} → {link.dst}: "
+                    "target page was not written"
+                )
+                continue
             by_source.setdefault(link.src, []).append({"to": link.dst, "kind": link.kind})
 
         for slug, edges in by_source.items():
@@ -706,6 +718,11 @@ class IngestPipeline:
                 (entry.get("to"), entry.get("kind"))
                 for entry in existing
                 if isinstance(entry, dict)
+                and entry.get("to")
+                and (
+                    self.repo.page_exists(str(entry["to"]))
+                    or self.db.resolve_alias(str(entry["to"]))
+                )
             }
             for edge in edges:
                 merged.add((edge["to"], edge["kind"]))

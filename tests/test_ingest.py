@@ -860,3 +860,49 @@ async def test_unparseable_record_falls_back_to_the_structurer(
 
     assert outcome.plan_source == "structurer"
     assert outcome.created
+
+
+async def test_planned_edges_to_unwritten_pages_are_dropped(
+    config, seeded, db, source
+) -> None:
+    """Reconcile writes typed edges to frontmatter *after* page verification.
+
+    That makes it the one door the per-page guardrail cannot see through. It
+    is reachable whenever a page is rejected or a human declines part of a
+    plan — both leave plan edges whose endpoint was never written, and without
+    this filter they would land in the graph as dead links.
+    """
+    plan = _plan(
+        entities=[_proposal("source/incremental", type="source")],
+        concepts=[_proposal("concept/incremental-indexing")],
+        links=[
+            _link("concept/incremental-indexing", "concept/knowledge-compilation", "part_of"),
+            _link("concept/incremental-indexing", "concept/never-written", "contradicts"),
+        ],
+    )
+    provider = FakeModelProvider(
+        {"hy4": [text_turn(RESEARCH_NOTES), json_turn(plan)]},
+        routes={
+            "这一个页面:`source/incremental`": [
+                tool_turn(_upsert("source/incremental", "增量索引的代价", SOURCE_BODY)),
+                _editor_done("source/incremental"),
+            ],
+            "这一个页面:`concept/incremental-indexing`": [
+                tool_turn(_upsert("concept/incremental-indexing", "增量索引", CONCEPT_BODY)),
+                _editor_done("concept/incremental-indexing"),
+            ],
+        },
+    )
+    pipeline = IngestPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+    outcome = await pipeline.run(source, approval=AutoApproveGate())
+
+    declared = seeded.read_page("concept/incremental-indexing").raw_frontmatter.get(
+        "links_out"
+    ) or []
+    targets = {entry["to"] for entry in declared}
+    assert "concept/knowledge-compilation" in targets
+    assert "concept/never-written" not in targets
+    assert any("never-written" in note for note in outcome.notes)
+
+    db.rebuild(seeded)
+    assert db.dead_links() == [], "reconcile must not leave a dead edge behind"
