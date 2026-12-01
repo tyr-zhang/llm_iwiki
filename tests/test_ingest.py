@@ -602,3 +602,73 @@ async def test_ingest_can_be_reverted_in_one_command(config, seeded, db, source)
     seeded.git("revert", "--no-edit", "-m", "1", "HEAD")
     assert not seeded.page_exists("concept/incremental-indexing")
     assert seeded.page_exists("concept/knowledge-compilation"), "revert must be surgical"
+
+
+# --------------------------------------------------------------------------- #
+# The source page is guaranteed, not requested
+# --------------------------------------------------------------------------- #
+
+
+async def test_missing_source_page_is_synthesized(config, seeded, db, source) -> None:
+    """A plan without a source page is completed by code, not retried.
+
+    Observed live: the analyst omitted the mandatory source page while every
+    other page it proposed linked to one. All seven editors then wrote a dead
+    link and were correctly refused — an entire ingest lost to one missing
+    page. "Every source gets a page" is a fixed rule, so the pipeline enforces
+    it (design §4.1).
+    """
+    plan = _plan(
+        concepts=[_proposal("concept/incremental-indexing")],
+        entities=[],  # no source page
+        source_slug="",
+    )
+    body = (
+        "增量索引把重建成本降到变更范围。\n\n"
+        "出自 [[source/incremental|增量索引的代价]]。\n"
+    )
+    provider = FakeModelProvider(
+        {"hy4": [text_turn(RESEARCH_NOTES), json_turn(plan)]},
+        routes={
+            "这一个页面:`source/incremental`": [
+                tool_turn(_upsert("source/incremental", "增量索引的代价", SOURCE_BODY)),
+                _editor_done("source/incremental"),
+            ],
+            "这一个页面:`concept/incremental-indexing`": [
+                tool_turn(_upsert("concept/incremental-indexing", "增量索引", body)),
+                _editor_done("concept/incremental-indexing"),
+            ],
+        },
+    )
+    pipeline = IngestPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+    outcome = await pipeline.run(source, approval=AutoApproveGate())
+
+    assert "source/incremental" in outcome.created, outcome.pages
+    assert seeded.page_exists("source/incremental")
+    # ...and it is not left an orphan.
+    db.rebuild(seeded)
+    assert db.links_in("source/incremental"), "the synthesized source page needs inbound links"
+
+
+async def test_a_differently_named_source_page_is_normalized(
+    config, seeded, db, source
+) -> None:
+    """The editors are told one slug for the source; the plan must match it."""
+    plan = _plan(
+        entities=[_proposal("source/some-other-name", type="source")],
+        concepts=[],
+    )
+    provider = FakeModelProvider(
+        {"hy4": [text_turn(RESEARCH_NOTES), json_turn(plan)]},
+        routes={
+            "这一个页面:`source/incremental`": [
+                tool_turn(_upsert("source/incremental", "增量索引的代价", SOURCE_BODY)),
+                _editor_done("source/incremental"),
+            ]
+        },
+    )
+    pipeline = IngestPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+    outcome = await pipeline.run(source, approval=AutoApproveGate())
+
+    assert outcome.plan.source_slug == "source/incremental"
+    assert not seeded.page_exists("source/some-other-name")

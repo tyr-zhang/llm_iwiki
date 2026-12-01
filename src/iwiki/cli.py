@@ -685,6 +685,82 @@ async def _run_lint(
         )
 
 
+@app.command()
+def serve(
+    root: RootOption = None,
+    host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port")] = 8787,
+    reload: Annotated[bool, typer.Option("--reload", help="开发模式热重载。")] = False,
+) -> None:
+    """启动 Web 端:页面阅读、Ingest 工作台、Diff Review、对话、图谱、成本面板。"""
+    try:
+        import uvicorn
+    except ImportError as exc:
+        raise typer.BadParameter(
+            "Web 端需要额外依赖:uv sync --extra web"
+        ) from exc
+
+    from iwiki.agentlib.provider import configure_models
+    from iwiki.web.app import create_app
+
+    config = load_config(root)
+    configure_models(config)
+    application = create_app(config)
+
+    static = Path(__file__).parent / "web" / "static"
+    if not (static / "index.html").is_file():
+        console.print(
+            "[yellow]⚠ 前端尚未构建[/],只有 API 可用。构建:"
+            "[dim]cd frontend && npm install && npm run build[/]"
+        )
+    console.print(f"[bold green]iwiki[/] → [cyan]http://{host}:{port}[/]")
+    console.print(f"  知识库 {config.root} · {config.models.analyst}/{config.models.editor}")
+    console.print(f"  API 文档 http://{host}:{port}/docs")
+    uvicorn.run(application, host=host, port=port, reload=reload, log_level="info")
+
+
+@app.command()
+def trace(
+    run_id: Annotated[str | None, typer.Argument(help="run id。省略则列出最近的 trace。")] = None,
+    root: RootOption = None,
+    limit: Annotated[int, typer.Option("--limit")] = 40,
+) -> None:
+    """回放一次 run:智能体读了什么、做了什么判断、每步花了多少 token。"""
+    from iwiki.agentlib.tracing import list_traces, read_trace
+
+    config = load_config(root)
+    if run_id is None:
+        available = list_traces(config.layout.runs)
+        if not available:
+            console.print("[dim]还没有 trace。[/]")
+            return
+        for name in available[:limit]:
+            console.print(f"  {name}")
+        return
+
+    spans = read_trace(config.layout.runs, run_id)
+    if not spans:
+        err_console.print(f"[red]找不到 trace:{run_id}[/]")
+        raise typer.Exit(1)
+
+    for span in spans:
+        if span.get("kind") != "span_end":
+            continue
+        kind = span.get("type", "?")
+        data = span.get("data") or {}
+        if kind == "function":
+            output = str(data.get("output", ""))[:120].replace("\n", " ")
+            console.print(f"  [cyan]tool[/] {data.get('name')} → [dim]{output}[/]")
+        elif kind == "generation":
+            usage = data.get("usage") or {}
+            console.print(
+                f"  [magenta]llm[/]  {data.get('model', '?')} "
+                f"[dim]in {usage.get('input_tokens', 0)} / out {usage.get('output_tokens', 0)}[/]"
+            )
+        if span.get("error"):
+            err_console.print(f"  [red]error[/] {str(span['error'])[:200]}")
+
+
 def main() -> None:
     app()
 

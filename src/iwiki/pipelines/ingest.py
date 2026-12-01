@@ -45,7 +45,7 @@ from iwiki.db.embed import build_embedder
 from iwiki.db.index import DerivedDB
 from iwiki.indexmd import rebuild_index
 from iwiki.markdown import MarkdownError, parse_source_ref
-from iwiki.models import IngestPlan, ProposedPage, RunRecord
+from iwiki.models import IngestPlan, ProposedLink, ProposedPage, RunRecord
 from iwiki.normalize import NormalizeResult, normalize_source, normalize_url
 from iwiki.normalize.manifest import SourceRecord
 from iwiki.paths import PathViolation, relative_to_root
@@ -288,7 +288,7 @@ class IngestPipeline:
             return outcome
         outcome.research_notes = notes
 
-        plan.source_slug = plan.source_slug or _source_slug(normalized)
+        plan = self._ensure_source_page(plan, normalized)
         outcome.plan = plan
         emit(
             "analyze:done",
@@ -342,6 +342,70 @@ class IngestPipeline:
             {"commit": outcome.commit, "branch": outcome.branch, "status": outcome.status},
         )
         return outcome
+
+    def _ensure_source_page(
+        self, plan: IngestPlan, normalized: NormalizeResult
+    ) -> IngestPlan:
+        """Guarantee the plan contains a page for the source itself.
+
+        ``taxonomy.md`` states that a source page is mandatory on every ingest,
+        and in a live run the analyst omitted it anyway — while every other
+        page it proposed linked to ``source/attention-is-all-you-need``. The
+        result was seven editors all writing a dead link and all being
+        correctly refused: a whole ingest lost to one missing page.
+
+        A fixed requirement belongs in code, not in a prompt that a model may
+        or may not honour (design §4.1). So the slug is derived deterministically
+        and the proposal is synthesized when it is absent.
+        """
+        expected = _source_slug(normalized)
+        plan.source_slug = expected
+
+        existing = [page for page in plan.all_pages() if page.type == "source"]
+        if existing:
+            # The analyst proposed one, but possibly under a different name.
+            # Normalize it so the editors' links and the page agree.
+            primary = existing[0]
+            if primary.slug != expected:
+                for bucket in (plan.entities, plan.concepts, plan.syntheses):
+                    for page in bucket:
+                        if page.slug == primary.slug:
+                            page.slug = expected
+                for link in plan.links:
+                    if link.src == primary.slug:
+                        link.src = expected
+                    if link.dst == primary.slug:
+                        link.dst = expected
+            return plan
+
+        total_lines = max(normalized.record.lines, 1)
+        plan.entities.insert(
+            0,
+            ProposedPage(
+                slug=expected,
+                type="source",
+                action="create",
+                title=normalized.record.title or expected,
+                rationale=(
+                    "每个 raw 源必须有一个摘要页(taxonomy.md)。"
+                    "分析阶段没有提出,由流水线补上。"
+                ),
+                evidence=[f"{normalized.raw_rel}#L1-L{min(total_lines, 80)}"],
+            ),
+        )
+        # Every other page in this batch cites the source, so give the source
+        # page inbound links from them rather than leaving it an orphan.
+        known = {page.slug for page in plan.all_pages()}
+        existing_links = {(link.src, link.dst, link.kind) for link in plan.links}
+        for page in plan.all_pages():
+            if page.slug == expected:
+                continue
+            edge = (expected, page.slug, "mentions")
+            if edge not in existing_links and page.slug in known:
+                plan.links.append(
+                    ProposedLink(src=expected, dst=page.slug, kind="mentions")
+                )
+        return plan
 
     # ------------------------------------------------------------------ #
     # Stage ④ detail
@@ -726,7 +790,16 @@ class IngestPipeline:
             )
         if proposal.merge_from:
             lines.append(f"- 需要并入的页面:{', '.join(proposal.merge_from)}")
-        lines.extend(["", f"本次源摘要:{plan.source_summary[:600]}", ""])
+        lines.extend(
+            [
+                "",
+                f"本源的页面 slug 是 `{plan.source_slug}` —— 引用本源时**必须用这个 slug**,"
+                "不要自己另起一个名字。",
+                "",
+                f"本次源摘要:{plan.source_summary[:600]}",
+                "",
+            ]
+        )
 
         template = self._template_for(proposal.type)
         if template:

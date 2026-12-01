@@ -1,0 +1,760 @@
+"""FastAPI application — the endpoints of design §7.5.
+
+The web app is a thin shell over the same pipelines the CLI drives. Nothing
+here knows how to ingest or lint; it starts a pipeline, streams its events, and
+resolves its approval gate. That keeps one implementation of the rules: a
+guardrail cannot be true on the command line and false in the browser.
+
+Writes serialize on the repo lock, so the web app and a CLI session running at
+the same time cannot interleave commits (design §5.3).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any
+
+from fastapi import Body, FastAPI, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from iwiki.agentlib.tracing import install_tracing, list_traces, read_trace
+from iwiki.config import IwikiConfig
+from iwiki.context import ApprovalDecision
+from iwiki.db.embed import build_embedder
+from iwiki.db.index import DerivedDB
+from iwiki.markdown import MarkdownError, extract_wikilinks, parse_source_ref
+from iwiki.paths import PathViolation, relative_to_root
+from iwiki.pipelines.ingest import IngestPipeline
+from iwiki.pipelines.lint import LintPipeline
+from iwiki.pipelines.query import QueryPipeline, archive_answer
+from iwiki.repo import GitError, WikiRepo
+from iwiki.taskqueue import LockTimeout, RepoLock, StaleWriteError
+from iwiki.web.runs import RunRegistry
+from iwiki.web.sse import sse_response
+
+__all__ = ["create_app"]
+
+
+# --------------------------------------------------------------------------- #
+# Request bodies
+# --------------------------------------------------------------------------- #
+
+
+class IngestRequest(BaseModel):
+    source: str = Field(description="Repo-relative raw path, or an http(s) URL.")
+    is_url: bool = False
+    category: str | None = None
+    force: bool = False
+    skip_screen: bool = False
+    auto_merge: bool = False
+    """Defaults to False in the web app: the whole point of the diff review
+    screen is that a human sees the change before it reaches main."""
+
+
+class ApproveRequest(BaseModel):
+    approved: bool = True
+    approved_pages: list[str] | None = None
+    rejected_pages: list[str] = Field(default_factory=list)
+    note: str = ""
+
+
+class QueryRequest(BaseModel):
+    question: str
+    session_id: str | None = None
+
+
+class ArchiveRequest(BaseModel):
+    slug: str
+    title: str
+
+
+class LintRequest(BaseModel):
+    semantic: bool = True
+    categories: list[str] | None = None
+
+
+class FixRequest(BaseModel):
+    finding_ids: list[str] = Field(default_factory=list)
+    mode: str = "auto"
+
+
+class PageEdit(BaseModel):
+    body: str
+    frontmatter: dict[str, Any] = Field(default_factory=dict)
+    content_hash: str = Field(description="The hash the edit was based on (optimistic lock).")
+    message: str = ""
+
+
+class ContradictionResolution(BaseModel):
+    status: str = "resolved"
+    note: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# Application
+# --------------------------------------------------------------------------- #
+
+
+def create_app(config: IwikiConfig, *, run_config: Any = None, cors: bool = True) -> FastAPI:
+    """Build the app for one knowledge base."""
+    app = FastAPI(
+        title="iwiki",
+        description="由智能体持续编译和维护的知识库",
+        version="0.1.0",
+    )
+    if cors:
+        # The Vite dev server runs on another port during development.
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+
+    repo = WikiRepo(config)
+    db = DerivedDB(
+        config,
+        embedder=build_embedder(
+            config.embedding, api_key=config.api_key, base_url=config.base_url
+        ),
+    )
+    registry = RunRegistry()
+    lock = RepoLock(config)
+    install_tracing(config.layout.runs)
+
+    app.state.config = config
+    app.state.repo = repo
+    app.state.db = db
+    app.state.registry = registry
+
+    # ------------------------------------------------------------------ #
+    # Sources and ingest
+    # ------------------------------------------------------------------ #
+
+    @app.post("/api/sources")
+    async def upload_source(file: UploadFile) -> dict[str, Any]:
+        """Accept an uploaded file into ``raw/`` without converting it yet.
+
+        Normalization is deliberately a separate step so the Ingest workbench
+        can preview the converted Markdown *before* any model call — the point
+        where a human can still fix a bad extraction for free (design §7.3 ①).
+        """
+        name = Path(file.filename or "upload").name
+        try:
+            target = _safe_raw_path(config, name)
+        except PathViolation as exc:
+            raise HTTPException(400, str(exc)) from exc
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("wb") as handle:
+            shutil.copyfileobj(file.file, handle)
+        return {
+            "source_id": relative_to_root(config.root, target),
+            "bytes": target.stat().st_size,
+        }
+
+    @app.post("/api/sources/normalize")
+    async def normalize_preview(
+        source: Annotated[str, Body(embed=True)],
+        is_url: Annotated[bool, Body(embed=True)] = False,
+    ) -> dict[str, Any]:
+        """Convert a source and return the Markdown for review. No LLM involved."""
+        from iwiki.normalize import ConversionError, normalize_source, normalize_url
+
+        try:
+            result = (
+                normalize_url(source, config)
+                if is_url
+                else normalize_source(source, config)
+            )
+        except ConversionError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        text = result.markdown_path.read_text(encoding="utf-8")
+        return {
+            "path": result.raw_rel,
+            "title": result.record.title,
+            "lines": result.record.lines,
+            "cached": result.cached,
+            "normalizer": result.record.normalizer,
+            "notes": result.notes,
+            "markdown": text[:200_000],
+        }
+
+    @app.post("/api/ingest")
+    async def start_ingest(request: IngestRequest) -> dict[str, Any]:
+        """Start an ingest. Returns immediately; follow progress over SSE."""
+        run_id = f"ingest-{datetime.now(UTC):%Y%m%d-%H%M%S}-{len(registry.list()):03d}"
+        state = registry.create(run_id, "ingest")
+        pipeline = IngestPipeline(config, repo=repo, db=db, run_config=run_config)
+
+        async def execute() -> None:
+            try:
+                with lock.held(timeout_s=600):
+                    outcome = await pipeline.run(
+                        request.source,
+                        approval=state.gate,
+                        run_id=run_id,
+                        force=request.force,
+                        category=request.category,
+                        is_url=request.is_url,
+                        auto_merge=request.auto_merge,
+                        skip_screen=request.skip_screen,
+                        on_event=state.stream.emit,
+                    )
+            except LockTimeout as exc:
+                state.finish(status="failed", error=f"another writer holds the repo: {exc}")
+            except Exception as exc:
+                state.finish(status="failed", error=f"{type(exc).__name__}: {exc}")
+            else:
+                state.finish(status=outcome.status, result=outcome)
+
+        state.task = asyncio.create_task(execute())
+        return {"run_id": run_id, "status": "running"}
+
+    @app.get("/api/ingest/{run_id}/events")
+    async def ingest_events(run_id: str) -> StreamingResponse:
+        state = _require_run(registry, run_id)
+        return StreamingResponse(
+            sse_response(state.stream),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/ingest/{run_id}")
+    async def ingest_status(run_id: str) -> dict[str, Any]:
+        state = _require_run(registry, run_id)
+        payload = state.summary()
+        if state.gate.plan is not None:
+            payload["plan"] = state.gate.plan.model_dump()
+            payload["approval_reasons"] = state.gate.reasons
+        if state.result is not None:
+            payload["outcome"] = _outcome_json(state.result)
+        return payload
+
+    @app.post("/api/ingest/{run_id}/approve")
+    async def approve_ingest(run_id: str, request: ApproveRequest) -> dict[str, Any]:
+        """Resolve a plan waiting at the approval gate."""
+        state = _require_run(registry, run_id)
+        if not state.awaiting_approval:
+            raise HTTPException(409, "this run is not waiting for approval")
+        decision = ApprovalDecision(
+            approved=request.approved,
+            approved_slugs=(
+                frozenset(request.approved_pages) if request.approved_pages is not None else None
+            ),
+            rejected_slugs=frozenset(request.rejected_pages),
+            note=request.note,
+            decided_by="web",
+        )
+        state.gate.resolve(decision)
+        return {"run_id": run_id, "approved": request.approved}
+
+    @app.get("/api/ingest/{run_id}/diff")
+    async def ingest_diff(run_id: str) -> dict[str, Any]:
+        """Unified diff of an ingest branch against main — the review surface."""
+        state = _require_run(registry, run_id)
+        branch = getattr(state.result, "branch", None)
+        if not branch:
+            raise HTTPException(404, "this run has no review branch")
+        return {
+            "branch": branch,
+            "base": "main",
+            "files": [
+                line
+                for line in repo.diff_between("main", branch, name_only=True).splitlines()
+                if line
+            ],
+            "diff": repo.diff_between("main", branch),
+        }
+
+    @app.post("/api/ingest/{run_id}/merge")
+    async def merge_ingest(run_id: str) -> dict[str, Any]:
+        state = _require_run(registry, run_id)
+        branch = getattr(state.result, "branch", None)
+        if not branch:
+            raise HTTPException(404, "this run has no review branch")
+        try:
+            with lock.held():
+                sha = repo.merge(branch, into="main", message=f"merge {branch}")
+                repo.delete_branch(branch)
+        except (GitError, LockTimeout) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"merged": True, "commit": sha}
+
+    @app.post("/api/ingest/{run_id}/discard")
+    async def discard_ingest(run_id: str) -> dict[str, Any]:
+        """Throw away an ingest branch. Nothing reaches main."""
+        state = _require_run(registry, run_id)
+        branch = getattr(state.result, "branch", None)
+        if not branch:
+            raise HTTPException(404, "this run has no review branch")
+        with lock.held():
+            repo.checkout("main")
+            repo.delete_branch(branch)
+            db.rebuild(repo)
+        return {"discarded": True, "branch": branch}
+
+    # ------------------------------------------------------------------ #
+    # Query
+    # ------------------------------------------------------------------ #
+
+    @app.post("/api/query")
+    async def start_query(request: QueryRequest) -> dict[str, Any]:
+        run_id = f"query-{datetime.now(UTC):%Y%m%d-%H%M%S}-{len(registry.list()):03d}"
+        state = registry.create(run_id, "query")
+        pipeline = QueryPipeline(config, repo=repo, db=db, run_config=run_config)
+
+        async def execute() -> None:
+            try:
+                # Queries do not write, so they do not take the repo lock.
+                outcome = await pipeline.run(
+                    request.question, run_id=run_id, on_event=state.stream.emit
+                )
+            except Exception as exc:
+                state.finish(status="failed", error=f"{type(exc).__name__}: {exc}")
+            else:
+                state.stream.emit("answer", _answer_json(outcome))
+                state.finish(status=outcome.status, result=outcome)
+
+        state.task = asyncio.create_task(execute())
+        return {"run_id": run_id, "status": "running"}
+
+    @app.get("/api/query/{run_id}/events")
+    async def query_events(run_id: str) -> StreamingResponse:
+        state = _require_run(registry, run_id)
+        return StreamingResponse(
+            sse_response(state.stream),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/query/{run_id}")
+    async def query_status(run_id: str) -> dict[str, Any]:
+        state = _require_run(registry, run_id)
+        payload = state.summary()
+        if state.result is not None:
+            payload.update(_answer_json(state.result))
+        return payload
+
+    @app.post("/api/query/{run_id}/archive")
+    async def archive_query(run_id: str, request: ArchiveRequest) -> dict[str, Any]:
+        """Write an answer back as a synthesis page. Human-triggered only."""
+        state = _require_run(registry, run_id)
+        if state.result is None:
+            raise HTTPException(409, "this query has no answer yet")
+        try:
+            with lock.held():
+                slug = archive_answer(
+                    state.result,
+                    config,
+                    slug=request.slug,
+                    title=request.title,
+                    repo=repo,
+                    db=db,
+                    decided_by="web",
+                )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"archived": slug}
+
+    # ------------------------------------------------------------------ #
+    # Lint
+    # ------------------------------------------------------------------ #
+
+    @app.post("/api/lint/run")
+    async def run_lint(request: LintRequest) -> dict[str, Any]:
+        pipeline = LintPipeline(config, repo=repo, db=db, run_config=run_config)
+        outcome = await pipeline.run(
+            semantic=request.semantic, categories=request.categories
+        )
+        app.state.last_lint = outcome
+        return {
+            "run_id": outcome.run_id,
+            "status": outcome.status,
+            "findings": [
+                {**finding.model_dump(), "id": finding.finding_id}
+                for finding in outcome.findings
+            ],
+            "health": outcome.health.model_dump(),
+            "recompile_queue": outcome.recompile_queue,
+            "cost_usd": outcome.cost_usd,
+            "duration_s": outcome.duration_s,
+        }
+
+    @app.post("/api/lint/fix")
+    async def fix_lint(request: FixRequest) -> dict[str, Any]:
+        outcome = getattr(app.state, "last_lint", None)
+        if outcome is None:
+            raise HTTPException(409, "run a lint pass first")
+        wanted = set(request.finding_ids)
+        selected = [
+            finding
+            for finding in outcome.findings
+            if not wanted or finding.finding_id in wanted
+        ]
+        pipeline = LintPipeline(config, repo=repo, db=db, run_config=run_config)
+        with lock.held():
+            results = pipeline.apply_fixes(selected, mode=request.mode, decided_by="web")
+        return {
+            "results": [
+                {
+                    "check": result.check,
+                    "slug": result.slug,
+                    "applied": result.applied,
+                    "detail": result.detail,
+                }
+                for result in results
+            ],
+            "applied": sum(1 for result in results if result.applied),
+        }
+
+    # ------------------------------------------------------------------ #
+    # Pages
+    # ------------------------------------------------------------------ #
+
+    @app.get("/api/pages")
+    async def list_pages(
+        type: str | None = None, status: str | None = None, limit: int = 500
+    ) -> dict[str, Any]:
+        rows = db.list_pages(type=type, status=status, limit=limit)
+        return {"pages": [dict(row) for row in rows], "total": db.page_count()}
+
+    @app.get("/api/pages/{slug:path}")
+    async def get_page(slug: str) -> dict[str, Any]:
+        page = repo.try_read_page(slug)
+        if page is None:
+            raise HTTPException(404, f"no such page: {slug}")
+        relative = relative_to_root(repo.root, page.path)
+        return {
+            "slug": page.slug,
+            "title": page.title,
+            "type": page.type,
+            "frontmatter": page.raw_frontmatter,
+            "body": page.body,
+            "content_hash": page.content_hash,
+            "links_out": [dict(row) for row in db.links_out(slug)],
+            "links_in": [dict(row) for row in db.links_in(slug)],
+            "sources": [
+                {
+                    "ref": str(ref),
+                    "path": ref.path,
+                    "anchor": ref.anchor,
+                    "resolves": repo.anchor_resolves(ref.path, ref.anchor),
+                }
+                for ref in page.source_refs()
+            ],
+            "history": repo.file_history(relative),
+            "path": relative,
+        }
+
+    @app.patch("/api/pages/{slug:path}")
+    async def edit_page(slug: str, edit: PageEdit) -> dict[str, Any]:
+        """Human edit, guarded by an optimistic lock on ``content_hash``.
+
+        A stale write is refused rather than merged: silently losing someone's
+        edit is worse than making them reload (design §5.3).
+        """
+        page = repo.try_read_page(slug)
+        if page is None:
+            raise HTTPException(404, f"no such page: {slug}")
+        if page.content_hash != edit.content_hash:
+            raise HTTPException(
+                409,
+                "this page changed since you loaded it. Reload and reapply your edit.",
+            )
+        try:
+            with lock.held():
+                updated = repo.write_page(
+                    slug, {**page.raw_frontmatter, **edit.frontmatter}, edit.body
+                )
+                db.index_page(repo, updated)
+                repo.commit(edit.message or f"human edit: {slug}")
+        except (StaleWriteError, LockTimeout) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        return {"slug": slug, "content_hash": updated.content_hash}
+
+    @app.get("/api/raw/{path:path}")
+    async def read_raw_file(
+        path: str, start: int | None = None, end: int | None = None
+    ) -> dict[str, Any]:
+        """Serve a raw source so a citation anchor can be clicked through to it."""
+        try:
+            text = repo.read_raw(path, start, end)
+        except PathViolation as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        return {"path": path, "start": start, "end": end, "text": text}
+
+    # ------------------------------------------------------------------ #
+    # Graph, inbox, health, cost, traces
+    # ------------------------------------------------------------------ #
+
+    @app.get("/api/graph")
+    async def graph(limit: int = 3000) -> dict[str, Any]:
+        data = db.graph(limit=limit)
+        return {"nodes": data.nodes, "edges": data.edges}
+
+    @app.get("/api/inbox")
+    async def inbox() -> dict[str, Any]:
+        """Everything waiting on a human decision (design §7.3 ③)."""
+        items = []
+        for path in repo.list_inbox():
+            if path.name == "README.md":
+                continue
+            text = path.read_text(encoding="utf-8")
+            from iwiki.markdown import split_frontmatter
+
+            try:
+                frontmatter, body = split_frontmatter(text)
+            except MarkdownError:
+                frontmatter, body = {}, text
+            items.append(
+                {
+                    "name": path.name,
+                    "kind": path.name.split("-", 1)[0],
+                    "frontmatter": frontmatter,
+                    "body": body,
+                    "path": relative_to_root(repo.root, path),
+                }
+            )
+        return {
+            "items": items,
+            "contradictions": [dict(row) for row in db.list_contradictions(status="open")],
+        }
+
+    @app.delete("/api/inbox/{name}")
+    async def resolve_inbox_item(name: str) -> dict[str, Any]:
+        """Clear an inbox item once a human has dealt with it."""
+        try:
+            path = _safe_inbox_path(config, name)
+        except PathViolation as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if not path.is_file():
+            raise HTTPException(404, f"no such inbox item: {name}")
+        with lock.held():
+            path.unlink()
+            db.rebuild(repo)
+            repo.commit(f"inbox: resolve {name}")
+        return {"resolved": name}
+
+    @app.post("/api/contradictions/{identifier}/resolve")
+    async def resolve_contradiction(
+        identifier: str, request: ContradictionResolution
+    ) -> dict[str, Any]:
+        if not db.resolve_contradiction(identifier, by="web", status=request.status):
+            raise HTTPException(404, f"no such contradiction: {identifier}")
+        return {"resolved": identifier, "status": request.status}
+
+    @app.get("/api/health")
+    async def health() -> dict[str, Any]:
+        metrics = db.health()
+        return {
+            "metrics": metrics.model_dump(),
+            "targets": {
+                key: {"value": value, "ok": ok} for key, (value, ok) in metrics.targets().items()
+            },
+            "history": db.health_history(),
+            "schema_version": config.schema_version,
+        }
+
+    @app.get("/api/cost")
+    async def cost() -> dict[str, Any]:
+        """The cost panel (design §7.3 ⑥). Spend must always be visible."""
+        today_cost, today_tokens = db.spend_today()
+        return {
+            "today": {"cost_usd": today_cost, "tokens": today_tokens},
+            "limits": {
+                "per_run_usd": config.budget.max_usd_per_run,
+                "per_day_usd": config.budget.max_usd_per_day,
+            },
+            "breakdown": db.cost_breakdown(),
+            "runs": [dict(row) for row in db.list_runs(limit=50)],
+        }
+
+    @app.get("/api/log")
+    async def activity_log(limit: int = 40) -> dict[str, Any]:
+        return {"log": repo.read_log(limit=limit)}
+
+    @app.get("/api/runs")
+    async def runs(op: str | None = None) -> dict[str, Any]:
+        return {
+            "live": [state.summary() for state in registry.list(op=op)],
+            "recorded": [dict(row) for row in db.list_runs(limit=50, op=op)],
+            "traces": list_traces(config.layout.runs)[:50],
+        }
+
+    @app.get("/api/runs/{run_id}/trace")
+    async def trace(run_id: str) -> dict[str, Any]:
+        """Replay one run's spans — the only effective way to debug L3."""
+        spans = read_trace(config.layout.runs, run_id)
+        if not spans:
+            raise HTTPException(404, f"no trace for {run_id}")
+        return {"run_id": run_id, "spans": spans}
+
+    @app.get("/api/index")
+    async def wiki_index(category: str | None = None) -> dict[str, Any]:
+        path = config.layout.index_md
+        if category:
+            candidate = config.layout.wiki / f"index-{category}.md"
+            if candidate.is_file():
+                path = candidate
+        return {
+            "markdown": path.read_text(encoding="utf-8") if path.is_file() else "",
+            "hierarchical": db.page_count() >= config.retrieval.hierarchical_index_threshold,
+        }
+
+    @app.get("/api/search")
+    async def search(
+        q: Annotated[str, Query(min_length=1)], mode: str = "keyword", limit: int = 20
+    ) -> dict[str, Any]:
+        hits = (
+            db.search_semantic(q, limit=limit)
+            if mode == "semantic" and db.embedder.enabled
+            else db.search_fts(q, limit=limit)
+        )
+        return {
+            "hits": [
+                {"slug": hit.slug, "title": hit.title, "score": hit.score,
+                 "snippet": hit.snippet, "mode": hit.mode}
+                for hit in hits
+            ],
+            "semantic_available": db.embedder.enabled,
+        }
+
+    @app.get("/api/config")
+    async def read_config() -> dict[str, Any]:
+        """Non-secret configuration, for the UI to show what it is running on."""
+        return {
+            "root": str(config.root),
+            "language": config.language,
+            "schema_version": config.schema_version,
+            "models": config.models.model_dump(exclude={"price_in_per_mtok",
+                                                        "price_out_per_mtok"}),
+            "approval": config.approval.model_dump(),
+            "retrieval": config.retrieval.model_dump(),
+            "embedding_backend": config.embedding.backend,
+            "pages": db.page_count(),
+        }
+
+    # ------------------------------------------------------------------ #
+    # Static frontend
+    # ------------------------------------------------------------------ #
+
+    static_dir = Path(__file__).parent / "static"
+    if static_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=static_dir / "assets"), name="assets")
+
+        @app.get("/{full_path:path}")
+        async def spa(full_path: str) -> FileResponse:
+            """Serve the SPA, letting client-side routing own unknown paths."""
+            candidate = static_dir / full_path
+            if full_path and candidate.is_file():
+                return FileResponse(candidate)
+            return FileResponse(static_dir / "index.html")
+
+    return app
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+
+def _require_run(registry: RunRegistry, run_id: str):
+    state = registry.get(run_id)
+    if state is None:
+        raise HTTPException(404, f"no such run: {run_id}")
+    return state
+
+
+def _safe_raw_path(config: IwikiConfig, name: str) -> Path:
+    from iwiki.normalize import category_for
+    from iwiki.paths import resolve_within
+
+    return resolve_within(
+        config.layout.raw, f"{category_for(name)}/{name}", allow_dir=False
+    )
+
+
+def _safe_inbox_path(config: IwikiConfig, name: str) -> Path:
+    from iwiki.paths import resolve_within
+
+    return resolve_within(config.layout.inbox, name, allow_dir=False)
+
+
+def _outcome_json(outcome: Any) -> dict[str, Any]:
+    return {
+        "status": outcome.status,
+        "created": outcome.created,
+        "updated": outcome.updated,
+        "branch": outcome.branch,
+        "commit": outcome.commit,
+        "cost_usd": outcome.cost_usd,
+        "tokens_in": outcome.tokens_in,
+        "tokens_out": outcome.tokens_out,
+        "duration_s": outcome.duration_s,
+        "quarantined": outcome.quarantined,
+        "notes": outcome.notes,
+        "research_notes": outcome.research_notes,
+        "log_entry": outcome.log_entry,
+        "pages": [
+            {
+                "slug": result.slug,
+                "action": result.action,
+                "status": result.status,
+                "error": result.error,
+                "problems": result.problems,
+            }
+            for result in outcome.pages
+        ],
+    }
+
+
+def _answer_json(outcome: Any) -> dict[str, Any]:
+    answer = outcome.answer
+    return {
+        "status": outcome.status,
+        "question": outcome.question,
+        "error": outcome.error,
+        "problems": outcome.problems,
+        "pages_read": outcome.pages_read,
+        "cost_usd": outcome.cost_usd,
+        "duration_s": outcome.duration_s,
+        "answer": (
+            {
+                "text": answer.text,
+                "confidence": answer.confidence,
+                "gaps": answer.gaps,
+                "worth_archiving": answer.worth_archiving,
+                "citations": [
+                    {
+                        "page": citation.page,
+                        "raw_anchor": citation.raw_anchor,
+                        "quote": citation.quote,
+                    }
+                    for citation in answer.citations
+                ],
+            }
+            if answer is not None
+            else None
+        ),
+    }
+
+
+def _links_in_body(body: str) -> list[str]:
+    return [link.target for link in extract_wikilinks(body)]
+
+
+def _anchor_ok(repo: WikiRepo, ref: str) -> bool:
+    try:
+        parsed = parse_source_ref(ref)
+    except MarkdownError:
+        return False
+    return repo.anchor_resolves(parsed.path, parsed.anchor)
