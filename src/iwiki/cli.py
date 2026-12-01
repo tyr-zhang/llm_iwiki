@@ -730,6 +730,14 @@ def serve(
     host: Annotated[str, typer.Option("--host")] = "127.0.0.1",
     port: Annotated[int, typer.Option("--port")] = 8787,
     reload: Annotated[bool, typer.Option("--reload", help="开发模式热重载。")] = False,
+    token: Annotated[
+        str | None,
+        typer.Option(
+            "--token",
+            envvar="IWIKI_TOKEN",
+            help="API 访问令牌。绑定到非回环地址时必填。也可用环境变量 IWIKI_TOKEN。",
+        ),
+    ] = None,
 ) -> None:
     """启动 Web 端:页面阅读、Ingest 工作台、Diff Review、对话、图谱、成本面板。"""
     try:
@@ -742,9 +750,16 @@ def serve(
     from iwiki.agentlib.provider import configure_models
     from iwiki.web.app import create_app
 
+    loopback = host in {"127.0.0.1", "localhost", "::1"}
+    if not loopback and not token:
+        raise typer.BadParameter(
+            f"绑定到 {host} 会把源材料暴露给网络。请设置 --token 或 IWIKI_TOKEN;"
+            "若只想本机访问,使用默认的 127.0.0.1。"
+        )
+
     config = load_config(root)
     configure_models(config)
-    application = create_app(config)
+    application = create_app(config, token=None if loopback else token)
 
     static = Path(__file__).parent / "web" / "static"
     if not (static / "index.html").is_file():

@@ -13,6 +13,7 @@
 
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
+import 'diff2html/bundles/css/diff2html.min.css'
 import { api, ProposedPage, RunStatus, subscribe } from '../api'
 
 type Stage = 'idle' | 'normalize' | 'screen' | 'analyze' | 'approval' | 'edit' | 'reconcile' | 'done'
@@ -431,10 +432,6 @@ function DiffReview({
         <strong>⑤ Diff Review — 像看 PR 一样</strong>
         <span className="small muted">{diff.files.length} 个文件</span>
       </div>
-      <link
-        rel="stylesheet"
-        href="https://cdn.jsdelivr.net/npm/diff2html/bundles/css/diff2html.min.css"
-      />
       <div dangerouslySetInnerHTML={{ __html: html }} />
       <div className="row" style={{ marginTop: 12 }}>
         <button className="primary" disabled={merge.isPending} onClick={() => merge.mutate()}>

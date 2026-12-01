@@ -101,13 +101,26 @@ class ContradictionResolution(BaseModel):
 # --------------------------------------------------------------------------- #
 
 
-def create_app(config: IwikiConfig, *, run_config: Any = None, cors: bool = True) -> FastAPI:
-    """Build the app for one knowledge base."""
+def create_app(
+    config: IwikiConfig,
+    *,
+    run_config: Any = None,
+    cors: bool = True,
+    token: str | None = None,
+) -> FastAPI:
+    """Build the app for one knowledge base.
+
+    ``token`` is required whenever the server is reachable beyond loopback.
+    Source material and traces are the user's private content; exposing them
+    to the local network without a credential is not a default we ship.
+    """
     app = FastAPI(
         title="iwiki",
         description="由智能体持续编译和维护的知识库",
         version="0.1.0",
     )
+    if token:
+        _install_token_guard(app, token)
     if cors:
         # The Vite dev server runs on another port during development.
         app.add_middleware(
@@ -665,6 +678,29 @@ def create_app(config: IwikiConfig, *, run_config: Any = None, cors: bool = True
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+
+
+def _install_token_guard(app: FastAPI, token: str) -> None:
+    """Require ``Authorization: Bearer <token>`` on every /api route.
+
+    The static SPA shell stays public: it contains no knowledge base content,
+    and the browser has to load it before it can ask for the token.
+    """
+    import hmac
+
+    from starlette.middleware.base import BaseHTTPMiddleware
+    from starlette.responses import JSONResponse
+
+    class TokenGuard(BaseHTTPMiddleware):
+        async def dispatch(self, request, call_next):
+            if request.url.path.startswith("/api/"):
+                supplied = request.headers.get("authorization", "")
+                expected = f"Bearer {token}"
+                if not hmac.compare_digest(supplied, expected):
+                    return JSONResponse({"detail": "unauthorized"}, status_code=401)
+            return await call_next(request)
+
+    app.add_middleware(TokenGuard)
 
 
 def _require_run(registry: RunRegistry, run_id: str):
