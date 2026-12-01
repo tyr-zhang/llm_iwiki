@@ -525,3 +525,33 @@ def test_verify_frontmatter_rejects_a_bad_slug() -> None:
     from iwiki.agentlib.guardrails import verify_frontmatter
 
     assert verify_frontmatter("Topic/Bad_Slug", {}) == ["invalid slug: 'Topic/Bad_Slug'"]
+
+
+def test_placeholder_links_are_named_as_such(ctx, seeded) -> None:
+    """Observed live: an editor wrote a literal [[链接]] with nothing to link to.
+
+    "Does not exist" sent it hunting for a missing page; the real problem was
+    that it had copied the template. Saying which it is makes the retry useful.
+    """
+    from iwiki.agentlib.guardrails import verify_page_text
+
+    problems = verify_page_text(
+        ctx,
+        "concept/x",
+        {"sources": ["raw/docs/karpathy-llm-wiki.md#L1"]},
+        "渲染 [[链接]] 和 [[entity/x|X]] 以及 [[这里]]。",
+    )
+    assert len(problems) == 3
+    assert all("template placeholder" in problem for problem in problems)
+
+
+def test_real_missing_page_still_reads_as_missing(ctx, seeded) -> None:
+    from iwiki.agentlib.guardrails import verify_page_text
+
+    problems = verify_page_text(
+        ctx,
+        "concept/x",
+        {"sources": ["raw/docs/karpathy-llm-wiki.md#L1"]},
+        "见 [[concept/genuinely-absent|某页]]。",
+    )
+    assert problems == ["link points at a page that does not exist: [[concept/genuinely-absent]]"]

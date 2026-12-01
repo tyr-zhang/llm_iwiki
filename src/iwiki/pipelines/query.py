@@ -134,7 +134,6 @@ class QueryPipeline:
                 stage="librarian",
             )
         except GuardrailRejection as exc:
-            # An answer citing a page that does not exist is not an answer.
             outcome.status = "rejected"
             outcome.error = str(exc)
             outcome.problems = exc.problems
@@ -145,16 +144,30 @@ class QueryPipeline:
             emit("query:failed", {"error": str(exc)})
         else:
             answer.pages_read = list(context.pages_read)
-            outcome.answer = self._tidy(answer, context)
             outcome.research_notes = notes
-            emit(
-                "query:done",
-                {
-                    "citations": len(outcome.answer.citations),
-                    "gaps": outcome.answer.gaps,
-                    "pages_read": outcome.answer.pages_read,
-                },
-            )
+
+            # Mechanical citation check, run here rather than as an output
+            # guardrail: the structurer carries no `output_type` (see
+            # build_structurer), so there is no structured output for a
+            # guardrail to intercept. An answer whose citations do not resolve
+            # is not an answer — it reads as sourced while being unsourced,
+            # which is worse than admitting a gap.
+            problems = self._verify_citations(answer)
+            if problems:
+                outcome.status = "rejected"
+                outcome.problems = problems
+                outcome.error = "; ".join(problems)
+                emit("query:rejected", {"problems": problems})
+            else:
+                outcome.answer = self._tidy(answer, context)
+                emit(
+                    "query:done",
+                    {
+                        "citations": len(outcome.answer.citations),
+                        "gaps": outcome.answer.gaps,
+                        "pages_read": outcome.answer.pages_read,
+                    },
+                )
 
         outcome.pages_read = list(context.pages_read)
         outcome.duration_s = (datetime.now(UTC) - started).total_seconds()
@@ -205,6 +218,31 @@ class QueryPipeline:
             "按你的工作手册:先 read_index 选候选页,再 read_page 读全文,"
             "顺 [[链接]] 展开 1–2 跳;index 导航不够时才用 search_wiki 兜底。"
         )
+
+    def _verify_citations(self, answer: Answer) -> list[str]:
+        """Check every citation against the filesystem.
+
+        A model can invent a citation; it cannot make the page or the lines
+        exist. Same asymmetry as ``citation_guard``, same reason it is
+        trustworthy.
+        """
+        from iwiki.markdown import MarkdownError, parse_source_ref
+
+        problems: list[str] = []
+        for citation in answer.citations:
+            page = citation.page.strip()
+            if page and not self.repo.page_exists(page) and not self.db.resolve_alias(page):
+                problems.append(f"citation names a page that does not exist: {page}")
+            if not citation.raw_anchor:
+                continue
+            try:
+                ref = parse_source_ref(str(citation.raw_anchor))
+            except MarkdownError:
+                problems.append(f"malformed citation anchor: {citation.raw_anchor}")
+                continue
+            if not self.repo.anchor_resolves(ref.path, ref.anchor):
+                problems.append(f"citation anchor does not resolve: {citation.raw_anchor}")
+        return problems
 
     def _tidy(self, answer: Answer, context: WikiContext) -> Answer:
         """Drop citations the structurer invented, keeping verified ones.

@@ -280,6 +280,7 @@ class IngestPipeline:
                 IngestPlan,
                 run_config=self.run_config,
                 stage="analyst",
+                accept=_plan_is_substantive,
             )
         except StructuredOutputError as exc:
             # A half-understood plan must never reach the wiki.
@@ -999,6 +1000,30 @@ async def ingest_source(
     """Ingest one source with a pipeline constructed for the occasion."""
     pipeline = IngestPipeline(config, run_config=kwargs.pop("run_config", None))
     return await pipeline.run(source, approval=approval, **kwargs)
+
+
+def _plan_is_substantive(plan: IngestPlan) -> str | None:
+    """Reject a schema-valid but empty plan, so the retry layer can fire.
+
+    Measured: on a loose endpoint the structurer returned
+    ``{"concepts":[],"entities":[],"links":[],...}`` after being handed an
+    18k-token research record. That validates perfectly, so without this check
+    the whole analysis was discarded as a well-formed nothing — and the
+    synthesized source page made the ingest *look* like it succeeded with one
+    page.
+
+    No source worth ingesting yields zero pages. If a human really does feed in
+    something empty, the analyst says so in ``needs_human`` and that counts.
+    """
+    if plan.est_pages_touched > 0:
+        return None
+    if plan.needs_human:
+        return None
+    return (
+        "计划里一个页面都没有。调研记录里列出的每个页面都必须出现在 "
+        "entities / concepts / syntheses 里 —— 请逐条数一遍记录中的条目,"
+        "把它们全部转换出来,不要漏。"
+    )
 
 
 def _with_line_numbers(text: str) -> str:

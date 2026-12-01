@@ -29,8 +29,6 @@ from agents import (
     Model,
     ModelProvider,
     ModelSettings,
-    OpenAIChatCompletionsModel,
-    OpenAIResponsesModel,
     RunConfig,
     set_default_openai_api,
     set_default_openai_client,
@@ -96,16 +94,6 @@ def configure_models(config: IwikiConfig, *, api: str | None = None) -> None:
     if selected in {"responses", "chat_completions"}:
         set_default_openai_api(selected)  # type: ignore[arg-type]
     _configured["api"] = selected
-
-
-def build_model(model_name: str, *, use_chat_completions: bool = False) -> Model:
-    """Construct a model object explicitly, bypassing the default provider."""
-    from openai import AsyncOpenAI
-
-    client = AsyncOpenAI()
-    if use_chat_completions:
-        return OpenAIChatCompletionsModel(model=model_name, openai_client=client)
-    return OpenAIResponsesModel(model=model_name, openai_client=client)
 
 
 # --------------------------------------------------------------------------- #

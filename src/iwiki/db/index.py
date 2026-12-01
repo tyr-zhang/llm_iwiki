@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import sqlite3
 from contextlib import closing, suppress
 from dataclasses import dataclass
@@ -1028,5 +1027,3 @@ def _chunk_page(page: Page) -> list[tuple[str, str]]:
             chunks.append((section.title, f"{header}\n\n{piece}"))
     return chunks
 
-
-_SNIPPET_WS = re.compile(r"\s+")

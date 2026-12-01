@@ -25,12 +25,13 @@ modifying the wiki — not discouraged from it by a prompt, but unable to.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Literal
 
 from agents import Agent, ModelSettings
 from pydantic import BaseModel, Field
 
-from iwiki.agentlib.guardrails import budget_guard, citation_guard, injection_guard
+from iwiki.agentlib.guardrails import budget_guard, injection_guard
 from iwiki.agentlib.tools import (
     ANALYST_TOOLS,
     EDIT_TOOLS,
@@ -194,13 +195,17 @@ def build_enricher(config: IwikiConfig, *, extra: dict[str, str] | None = None):
 
 _STRUCTURER_ROLE = """你是一个格式转换器。
 
-你的唯一工作:把别人给你的调研记录,原样转换成指定 schema 的 JSON 对象。
+你的唯一工作:把别人给你的调研记录,**完整地**转换成指定 schema 的 JSON 对象。
 
 - **你没有任何工具。** 你不能读文件、不能检索、不能核实任何事。
 - 因此你**绝不能新增记录里没有的信息**。编出来的溯源和链接会在写入时
   被机械校验拒绝,那一轮就白跑了。
-- 记录里没提到的字段,留空值或空数组。**留空是正确答案,猜不是。**
-- 只输出 JSON 对象。不要代码块围栏,不要任何解释文字。
+- 但也**绝不能漏**。记录里列了几个页面,JSON 里就必须有几个 ——
+  漏掉的条目等于把别人的调研成果扔了,这一轮也就白跑了。
+- 记录里确实没提到的字段,才留空值或空数组。
+- 只输出 JSON 对象。不要代码块围栏,不要任何解释文字,不要省略任何数组元素。
+
+**先把记录里的条目逐条数清楚,再开始输出。** 输出完检查一遍数量对不对。
 """
 
 _STRUCTURED_TYPES: dict[str, type[BaseModel]] = {
@@ -213,22 +218,34 @@ _STRUCTURED_TYPES: dict[str, type[BaseModel]] = {
 def build_structurer(
     config: IwikiConfig,
     kind: Literal["plan", "answer", "lint"],
-    *,
-    guardrails: bool = True,
 ):
     """A tool-less agent that turns research notes into a typed object.
 
     Having no tools is the safety property, not an optimization: a structurer
     can only reshape what was already found and verified, never reach out for
     something new.
+
+    Note what is *absent*: no ``output_type``. Setting one makes the SDK send
+    ``response_format: json_schema``, and on the gateway this was built
+    against that is actively harmful — the model returns a schema-shaped but
+    **empty** object and spends its remaining budget on reasoning. An empty
+    ``IngestPlan`` validates cleanly, so the retry layer never fires and a
+    whole analysis is silently discarded (measured: an 18k-token research
+    record converted to ``{"concepts":[],"entities":[],...}``).
+
+    Asking for JSON as text and validating it ourselves works identically on a
+    compliant provider — :func:`iwiki.agentlib.structured.run_structured`
+    parses, validates against the same Pydantic model, and retries with the
+    validation error. One code path, no provider branching.
     """
+    schema = json.dumps(
+        _STRUCTURED_TYPES[kind].model_json_schema(), ensure_ascii=False, indent=1
+    )[:8000]
     return Agent[WikiContext](
         name=f"structurer:{kind}",
-        instructions=_STRUCTURER_ROLE,
+        instructions=f"{_STRUCTURER_ROLE}\n\n## 目标 JSON Schema\n\n```json\n{schema}\n```\n",
         model=config.models.editor,
         tools=[],
-        output_type=_STRUCTURED_TYPES[kind],
         input_guardrails=[budget_guard],
-        output_guardrails=[citation_guard] if (guardrails and kind == "answer") else [],
         model_settings=model_settings_for(config, reasoning="low"),
     )

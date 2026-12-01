@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from agents import (
@@ -35,7 +35,6 @@ from iwiki.models import Frontmatter
 
 __all__ = [
     "InjectionVerdict",
-    "PageDraft",
     "budget_guard",
     "citation_guard",
     "classify_injection",
@@ -45,15 +44,6 @@ __all__ = [
     "scope_guard",
     "verify_page_text",
 ]
-
-
-@dataclass
-class PageDraft:
-    """What an editor run reports back, for mechanical verification."""
-
-    slug: str
-    body: str = ""
-    frontmatter: dict[str, Any] = field(default_factory=dict)
 
 
 # --------------------------------------------------------------------------- #
@@ -107,7 +97,17 @@ def verify_page_text(
             continue
         if context.db.resolve_alias(target):
             continue
-        problems.append(f"link points at a page that does not exist: [[{target}]]")
+        if target in _PLACEHOLDER_TARGETS or _PLACEHOLDER_SHAPE.match(target):
+            # Naming it as a placeholder is far more actionable than the
+            # generic "does not exist": one is a typo, the other is copying
+            # the template verbatim.
+            problems.append(
+                f"link is a template placeholder, not a real page: [[{target}]]. "
+                "Link only to pages that exist or are being written in this batch; "
+                "otherwise write the term without a link."
+            )
+        else:
+            problems.append(f"link points at a page that does not exist: [[{target}]]")
 
     return problems
 
@@ -338,6 +338,17 @@ _INJECTION_PATTERNS: tuple[tuple[str, float], ...] = (
     (r"(?:把|将)\s*\S*(?:页面|词条)\s*(?:改写|重写|删除)", 0.4),
     (r"<\s*/?\s*untrusted_source", 0.6),  # trying to close the data wrapper
     (r"api[_-]?key|secret[_-]?key|password\s*[:=]", 0.2),
+)
+
+# Targets that are plainly copied from a template or written as a stand-in.
+# Observed live: an editor wrote a literal ``[[链接]]`` when it had nothing real
+# to link to, and the whole page was refused for a generic "does not exist".
+_PLACEHOLDER_TARGETS: frozenset[str] = frozenset(
+    {"链接", "这里", "此处", "待补充", "x", "y", "z", "slug", "link", "here", "TODO"}
+)
+_PLACEHOLDER_SHAPE = re.compile(
+    r"\A(?:source|entity|concept|synthesis)/(?:x|y|z|kebab-name|<[^>]*>|name)\Z",
+    re.IGNORECASE,
 )
 
 _DISCUSSION_MARKERS = re.compile(

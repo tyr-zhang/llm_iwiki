@@ -704,3 +704,81 @@ async def test_long_source_falls_back_to_ranged_reads(config, seeded, db) -> Non
     assert "源的全文" not in task
     assert "read_raw" in task
     assert "不要反复读同一段" in task
+
+
+async def test_empty_plan_triggers_a_retry_not_a_silent_success(
+    config, seeded, db, source
+) -> None:
+    """A schema-valid empty plan is a failure, not a result.
+
+    Measured on a loose endpoint: handed an 18k-token research record, the
+    structurer returned {"concepts":[],"entities":[],...}. That validates
+    perfectly, so the retry layer never fired — and the synthesized source
+    page made the ingest *look* like it had succeeded with one page.
+    """
+    empty = _plan(concepts=[], entities=[], source_slug="")
+    full = _plan(
+        concepts=[_proposal("concept/incremental-indexing")],
+        entities=[_proposal("source/incremental", type="source")],
+    )
+    provider = FakeModelProvider(
+        {
+            "hy4": [
+                text_turn(RESEARCH_NOTES),
+                json_turn(empty),  # first attempt: well-formed nothing
+                json_turn(full),  # retry, after being told what was wrong
+            ]
+        },
+        routes={
+            "这一个页面:`source/incremental`": [
+                tool_turn(_upsert("source/incremental", "增量索引的代价", SOURCE_BODY)),
+                _editor_done("source/incremental"),
+            ],
+            "这一个页面:`concept/incremental-indexing`": [
+                tool_turn(_upsert("concept/incremental-indexing", "增量索引", CONCEPT_BODY)),
+                _editor_done("concept/incremental-indexing"),
+            ],
+        },
+    )
+    pipeline = IngestPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+    outcome = await pipeline.run(source, approval=AutoApproveGate())
+
+    assert set(outcome.created) == {"source/incremental", "concept/incremental-indexing"}
+    retry_prompt = str(provider.model("hy4").calls[2]["input"])
+    assert "一个页面都没有" in retry_prompt, "the retry must name the actual defect"
+
+
+async def test_empty_plan_with_needs_human_is_accepted(config, seeded, db, source) -> None:
+    """An honest 'I could not make sense of this' is a legitimate outcome."""
+    plan = _plan(
+        concepts=[], entities=[], needs_human=["这份源是一张扫描件,没有可抽取的文本"]
+    )
+    provider = FakeModelProvider(
+        {"hy4": [text_turn(RESEARCH_NOTES), json_turn(plan)]},
+        routes={
+            "这一个页面:`source/incremental`": [
+                tool_turn(_upsert("source/incremental", "增量索引的代价", SOURCE_BODY)),
+                _editor_done("source/incremental"),
+            ]
+        },
+    )
+    pipeline = IngestPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+    outcome = await pipeline.run(source, approval=AutoApproveGate())
+
+    assert outcome.plan.needs_human
+    assert any("needs_human" in reason for reason in outcome.approval_reasons)
+
+
+def test_structurers_carry_no_response_format(config) -> None:
+    """Setting one makes this gateway return an empty object and burn the rest.
+
+    The schema still reaches the model — it is composed into the instructions
+    — and run_structured validates the reply against the same Pydantic model.
+    """
+    from iwiki.agentlib.factory import build_structurer
+
+    for kind in ("plan", "answer", "lint"):
+        structurer = build_structurer(config, kind)
+        assert structurer.output_type is None, f"{kind} structurer must not set output_type"
+        assert structurer.tools == [], "a structurer must not be able to fetch anything"
+        assert "JSON Schema" in str(structurer.instructions)

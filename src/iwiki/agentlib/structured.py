@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from typing import Any
 
 from agents import Agent, ModelBehaviorError, Runner
@@ -77,6 +78,7 @@ async def research_then_structure[ModelT: BaseModel](
     max_turns: int = 14,
     run_config: Any = None,
     stage: str = "",
+    accept: Callable[[ModelT], str | None] | None = None,
 ) -> tuple[ModelT, str]:
     """Investigate with tools, then convert the findings into a typed object.
 
@@ -120,6 +122,7 @@ async def research_then_structure[ModelT: BaseModel](
         max_turns=2,
         run_config=run_config,
         stage=f"{label}:structure",
+        accept=accept,
     )
     return structured, notes
 
@@ -186,6 +189,7 @@ async def run_structured[ModelT: BaseModel](
     max_turns: int = 12,
     run_config: Any = None,
     stage: str = "",
+    accept: Callable[[ModelT], str | None] | None = None,
 ) -> ModelT:
     """Run *agent* until it yields a valid *output_type*, or give up loudly.
 
@@ -193,6 +197,11 @@ async def run_structured[ModelT: BaseModel](
         retries: Extra attempts after the first. Each retry includes the
             previous validation error, so the model is correcting a specific
             defect rather than guessing again.
+        accept: Optional semantic check, returning a complaint string to
+            reject on. Schema validity is not sufficient: an *empty*
+            ``IngestPlan`` validates perfectly, and on a loose endpoint that
+            is exactly what comes back — so without this hook a whole
+            analysis gets silently discarded as a well-formed nothing.
     """
     label = stage or agent.name
     attempt_input = agent_input
@@ -211,9 +220,14 @@ async def run_structured[ModelT: BaseModel](
             )
             parsed = _coerce(result.final_output, output_type)
             if parsed is not None:
-                return parsed
-            last_text = str(result.final_output)
-            reason = "reply was not a valid object for the required schema"
+                complaint = accept(parsed) if accept is not None else None
+                if complaint is None:
+                    return parsed
+                last_text = str(result.final_output)[:_MAX_FEEDBACK_CHARS]
+                reason = complaint
+            else:
+                last_text = str(result.final_output)
+                reason = "reply was not a valid object for the required schema"
         except ModelBehaviorError as exc:
             # The SDK raises this when the endpoint ignored the schema.
             last_text = str(exc)
