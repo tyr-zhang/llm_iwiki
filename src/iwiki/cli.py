@@ -214,6 +214,477 @@ def health(
         )
 
 
+@app.command()
+def ingest(
+    sources: Annotated[
+        list[str], typer.Argument(help="要摄入的文件、目录或 URL。可给多个。")
+    ],
+    root: RootOption = None,
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="自动通过审批。只用于你信任的素材。")
+    ] = False,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="只看计划,不写入任何东西。")
+    ] = False,
+    force: Annotated[bool, typer.Option("--force", help="忽略 sha256 缓存,强制重新摄入。")] = False,
+    category: Annotated[
+        str | None, typer.Option("--category", help="raw/ 下的子目录(docs/clips/im/code)。")
+    ] = None,
+    skip_screen: Annotated[
+        bool,
+        typer.Option(
+            "--skip-screen",
+            help="跳过注入检测。仅用于放行你已亲自读过、确认是误判的源。",
+        ),
+    ] = False,
+    no_merge: Annotated[
+        bool, typer.Option("--no-merge", help="留在 ingest/ 分支上供 diff review,不合并。")
+    ] = False,
+) -> None:
+    """摄入一个或多个源:读源 → 产出计划 → 审批 → 逐页写入 → 更新索引与日志。"""
+    import asyncio
+
+    config = load_config(root)
+    targets = _expand_sources(sources, config)
+    if not targets:
+        err_console.print("[red]没有可摄入的源。[/]")
+        raise typer.Exit(1)
+
+    if dry_run:
+        gate = _dry_run_gate()
+    elif yes:
+        from iwiki.context import AutoApproveGate
+
+        gate = AutoApproveGate(by="cli --yes")
+    else:
+        gate = _interactive_gate()
+
+    asyncio.run(
+        _ingest_all(
+            config,
+            targets,
+            gate=gate,
+            force=force,
+            category=category,
+            skip_screen=skip_screen,
+            auto_merge=not no_merge,
+            dry_run=dry_run,
+        )
+    )
+
+
+def _expand_sources(sources: list[str], config: IwikiConfig) -> list[tuple[str, bool]]:
+    """Resolve arguments into ``(target, is_url)`` pairs, expanding directories."""
+    from iwiki.normalize import SUPPORTED_SUFFIXES
+
+    targets: list[tuple[str, bool]] = []
+    for entry in sources:
+        if entry.startswith(("http://", "https://")):
+            targets.append((entry, True))
+            continue
+        path = Path(entry).expanduser()
+        if not path.exists() and not path.is_absolute():
+            path = config.root / entry
+        if path.is_dir():
+            for found in sorted(path.rglob("*")):
+                if (
+                    found.is_file()
+                    and found.suffix.lower() in SUPPORTED_SUFFIXES
+                    and not found.name.startswith(".")
+                ):
+                    targets.append((str(found), False))
+        else:
+            targets.append((str(path), False))
+    return targets
+
+
+async def _ingest_all(
+    config: IwikiConfig,
+    targets: list[tuple[str, bool]],
+    *,
+    gate,
+    force: bool,
+    category: str | None,
+    skip_screen: bool,
+    auto_merge: bool,
+    dry_run: bool,
+) -> None:
+    from iwiki.agentlib.provider import configure_models
+    from iwiki.agentlib.tracing import install_tracing
+    from iwiki.pipelines.ingest import IngestPipeline
+    from iwiki.taskqueue import RepoLock
+
+    configure_models(config)
+    install_tracing(config.layout.runs)
+
+    pipeline = IngestPipeline(config)
+    lock = RepoLock(config)
+    total_cost = 0.0
+
+    for index, (target, is_url) in enumerate(targets, start=1):
+        label = target if len(target) < 70 else "…" + target[-67:]
+        console.rule(f"[bold]({index}/{len(targets)})[/] {label}")
+        try:
+            # Single writer: every write serializes on the repo lock (§5.3).
+            with lock.held():
+                outcome = await pipeline.run(
+                    target,
+                    approval=gate,
+                    force=force,
+                    category=category,
+                    is_url=is_url,
+                    auto_merge=auto_merge,
+                    skip_screen=skip_screen,
+                    on_event=_print_event,
+                )
+        except Exception as exc:
+            err_console.print(f"[red]✗ 失败:[/] {type(exc).__name__}: {exc}")
+            continue
+
+        total_cost += outcome.cost_usd
+        _print_outcome(outcome, dry_run=dry_run)
+
+    if len(targets) > 1:
+        console.print(f"\n[bold]合计成本:[/] ${total_cost:.4f}")
+
+
+def _print_event(name: str, data: dict) -> None:
+    """Progress lines, one per stage. Quiet by design — the plan preview and
+    the final summary carry the detail."""
+    if name == "normalize:done":
+        tag = "[dim](缓存命中)[/]" if data.get("cached") else ""
+        console.print(f"  ① normalize  {data['path']} · {data.get('lines', 0)} 行 {tag}")
+        for note in data.get("notes") or []:
+            console.print(f"     [yellow]⚠ {note}[/]")
+    elif name == "screen:done" and data.get("verdict") == "injection":
+        console.print(f"  [red]⚠ 注入检测命中:[/] {data.get('reason', '')}")
+    elif name == "screen:skipped":
+        console.print("  [yellow]① screen 已跳过[/]")
+    elif name == "analyze:start":
+        console.print(f"  ② analyze    [dim]{data['model']},只读工具[/]")
+    elif name == "analyze:done":
+        console.print(
+            f"     计划影响 {data['pages']} 个页面"
+            + (f",{data['contradictions']} 处矛盾" if data["contradictions"] else "")
+            + f" [dim](${data['cost']:.4f})[/]"
+        )
+    elif name == "analyze:failed":
+        console.print("  [red]② analyze 未能产出可用计划[/]")
+    elif name == "edit:start":
+        console.print(f"  ④ edit       {len(data['pages'])} 个页面,并行")
+    elif name == "edit:page:done":
+        console.print(f"     [green]✓[/] {data['slug']}")
+    elif name in {"edit:page:rejected", "edit:page:failed", "edit:page:noop"}:
+        detail = "; ".join(data.get("problems", [])) or data.get("error", "未写入")
+        console.print(f"     [red]✗[/] {data['slug']} [dim]{detail[:120]}[/]")
+    elif name == "reconcile:done" and data.get("commit"):
+        console.print(f"  ⑤ reconcile  commit [yellow]{data['commit'][:8]}[/]")
+
+
+def _print_outcome(outcome, *, dry_run: bool) -> None:
+    from iwiki.pipelines.ingest import IngestOutcome
+
+    assert isinstance(outcome, IngestOutcome)
+
+    if outcome.status == "skipped":
+        console.print("[dim]↷ 源未改动,跳过(零成本)。[/]")
+        return
+    if outcome.status == "quarantined":
+        console.print("[red]⚠ 源已隔离,知识库未被修改。[/] 见 wiki/_inbox/")
+        for note in outcome.notes:
+            console.print(f"  [dim]{note}[/]")
+        return
+    if outcome.status == "needs_human":
+        console.print("[yellow]⚠ 分析阶段未产出可用计划,已记入 wiki/_inbox/。知识库未被修改。[/]")
+        return
+    if outcome.status == "rejected":
+        verb = "计划预览完成(未写入)" if dry_run else "计划被拒绝"
+        console.print(f"[yellow]↷ {verb}。[/]")
+        return
+
+    console.print(
+        f"[bold green]✓[/] {outcome.status} · "
+        f"新建 {len(outcome.created)},更新 {len(outcome.updated)} · "
+        f"${outcome.cost_usd:.4f} · {outcome.duration_s:.0f}s"
+    )
+    failed = [result for result in outcome.pages if not result.ok]
+    if failed:
+        console.print(f"  [red]{len(failed)} 个页面未写入:[/]")
+        for result in failed:
+            reason = "; ".join(result.problems) or result.error
+            console.print(f"    [dim]{result.slug}: {reason[:160]}[/]")
+    if outcome.branch and outcome.status == "awaiting_review":
+        console.print(
+            f"  分支 [cyan]{outcome.branch}[/] 待审查:"
+            f"`git diff main...{outcome.branch}`"
+        )
+
+
+def _dry_run_gate():
+    from iwiki.context import DenyGate
+
+    class PreviewGate(DenyGate):
+        async def request(self, plan, reasons):
+            _render_plan(plan, reasons)
+            return await super().request(plan, reasons)
+
+    return PreviewGate()
+
+
+def _interactive_gate():
+    """The CLI's approval gate: show the plan as a diff preview, then ask."""
+    from iwiki.context import ApprovalDecision, CallbackGate
+
+    def ask(plan, reasons) -> ApprovalDecision:
+        _render_plan(plan, reasons)
+        choice = typer.prompt(
+            "  [a] 全部通过  [s] 逐页选择  [n] 拒绝", default="a", show_default=True
+        ).strip().lower()
+        if choice.startswith("n"):
+            return ApprovalDecision.reject(note="rejected at the CLI prompt", by="cli")
+        if choice.startswith("s"):
+            approved: set[str] = set()
+            for page in plan.all_pages():
+                marker = " [red](高风险)[/]" if page.is_high_risk else ""
+                console.print(f"    {page.action} {page.slug}{marker}")
+                # High-risk proposals default to "no": the gate exists to make
+                # the destructive case the deliberate one.
+                if typer.confirm("      通过?", default=not page.is_high_risk):
+                    approved.add(page.slug)
+            return ApprovalDecision(
+                approved=bool(approved),
+                approved_slugs=frozenset(approved),
+                note="page-by-page selection",
+                decided_by="cli",
+            )
+        return ApprovalDecision.accept_all(note="approved at the CLI prompt", by="cli")
+
+    return CallbackGate(ask)
+
+
+def _render_plan(plan, reasons: list[str]) -> None:
+    """The plan preview — the CLI's equivalent of the web diff review."""
+    pages = plan.all_pages()
+    console.print()
+    console.print(
+        f"[bold]计划预览[/] · 将影响 {len(pages)} 个页面"
+        f"(新建 {sum(1 for p in pages if p.action == 'create')},"
+        f"更新 {sum(1 for p in pages if p.action == 'update')})"
+    )
+    if plan.source_summary:
+        console.print(f"[dim]源摘要:{plan.source_summary[:200]}[/]")
+    for page in pages:
+        if page.is_high_risk:
+            detail = "整页重写" if page.action == "update" else page.action
+            console.print(
+                f"  [red]⚠[/] {detail} [bold]{page.slug}[/] [dim]{page.rationale[:70]}[/]"
+            )
+        else:
+            sections = f" §{', §'.join(page.target_sections)}" if page.target_sections else ""
+            console.print(
+                f"  [green]☑[/] {page.action} {page.slug}{sections} "
+                f"[dim]{page.rationale[:70]}[/]"
+            )
+    for contradiction in plan.contradictions:
+        console.print(
+            f"  [red]🔴 矛盾[/] {contradiction.page_a} ↔ {contradiction.page_b}: "
+            f"{contradiction.claim_a[:40]} / {contradiction.claim_b[:40]}"
+        )
+    for item in plan.needs_human:
+        console.print(f"  [yellow]? 需人工[/] {item[:120]}")
+    if reasons:
+        console.print(f"[yellow]需要审批的原因:[/] {'; '.join(reasons)}")
+    console.print()
+
+
+@app.command()
+def query(
+    question: Annotated[str, typer.Argument(help="你的问题。")],
+    root: RootOption = None,
+    show_notes: Annotated[
+        bool, typer.Option("--notes", help="同时显示智能体的调研记录。")
+    ] = False,
+    archive: Annotated[
+        str | None,
+        typer.Option("--archive", help="答完后归档为综述页,给出 slug(synthesis/<name>)。"),
+    ] = None,
+) -> None:
+    """向知识库提问。index 导航 → 顺链展开 → 带引用作答。"""
+    import asyncio
+
+    config = load_config(root)
+    asyncio.run(_run_query(config, question, show_notes=show_notes, archive=archive))
+
+
+async def _run_query(
+    config: IwikiConfig, question: str, *, show_notes: bool, archive: str | None
+) -> None:
+    from iwiki.agentlib.provider import configure_models
+    from iwiki.agentlib.tracing import install_tracing
+    from iwiki.pipelines.query import QueryPipeline, archive_answer
+
+    configure_models(config)
+    install_tracing(config.layout.runs)
+
+    pipeline = QueryPipeline(config)
+    with console.status("[dim]检索中…[/]"):
+        outcome = await pipeline.run(question)
+
+    if not outcome.ok:
+        err_console.print(f"[red]✗ {outcome.status}:[/] {outcome.error}")
+        for problem in outcome.problems:
+            err_console.print(f"  [dim]{problem}[/]")
+        raise typer.Exit(1)
+
+    answer = outcome.answer
+    assert answer is not None
+
+    console.print()
+    console.print(answer.text)
+    console.print()
+
+    if answer.citations:
+        table = Table(title="引用", show_lines=False)
+        table.add_column("页面", style="cyan")
+        table.add_column("raw 锚点", style="dim")
+        table.add_column("原文片段")
+        for citation in answer.citations:
+            table.add_row(
+                citation.page, citation.raw_anchor or "—", citation.quote[:70]
+            )
+        console.print(table)
+    else:
+        console.print("[yellow]⚠ 这个答案没有任何引用 —— 请谨慎对待。[/]")
+
+    if answer.gaps:
+        console.print("\n[bold]知识缺口[/](可转为下一轮 ingest 的素材需求):")
+        for gap in answer.gaps:
+            console.print(f"  • {gap}")
+
+    console.print(
+        f"\n[dim]置信度 {answer.confidence} · 读了 {len(outcome.pages_read)} 页 · "
+        f"${outcome.cost_usd:.4f} · {outcome.duration_s:.0f}s[/]"
+    )
+    if show_notes and outcome.research_notes:
+        console.print("\n[dim]── 调研记录 ──[/]")
+        console.print(f"[dim]{outcome.research_notes[:3000]}[/]")
+
+    if answer.worth_archiving and not archive:
+        console.print(
+            "\n[yellow]这个答案自评值得归档。[/] 要固化为综述页,重跑并加上:"
+            "[dim]--archive synthesis/<name>[/]"
+        )
+    if archive:
+        # Write-back is human-triggered by construction: it only happens
+        # because this flag was typed (design §4.3).
+        title = typer.prompt("  归档页标题", default=question[:40])
+        slug = archive_answer(
+            outcome, config, slug=archive, title=title, decided_by="cli --archive"
+        )
+        console.print(f"[bold green]✓[/] 已归档为 [cyan]{slug}[/]")
+
+
+@app.command()
+def lint(
+    root: RootOption = None,
+    structural_only: Annotated[
+        bool,
+        typer.Option("--structural-only", help="只跑 SQL 结构检查。零 token,适合定时任务。"),
+    ] = False,
+    fix: Annotated[
+        bool, typer.Option("--fix", help="应用白名单内的自动修复。")
+    ] = False,
+    fix_reviewed: Annotated[
+        bool,
+        typer.Option("--fix-reviewed", help="应用全部有机械修法的问题(视作你已逐条看过)。"),
+    ] = False,
+    category: Annotated[
+        list[str] | None, typer.Option("--category", help="只检查某些类目,可重复。")
+    ] = None,
+) -> None:
+    """知识库体检:L1 结构(SQL,零 token)→ L2 语义(LLM)。"""
+    import asyncio
+
+    config = load_config(root)
+    asyncio.run(
+        _run_lint(
+            config,
+            semantic=not structural_only,
+            categories=category,
+            fix=fix or fix_reviewed,
+            mode="reviewed" if fix_reviewed else "auto",
+        )
+    )
+
+
+async def _run_lint(
+    config: IwikiConfig,
+    *,
+    semantic: bool,
+    categories: list[str] | None,
+    fix: bool,
+    mode: str,
+) -> None:
+    from iwiki.pipelines.lint import LintPipeline
+
+    if semantic:
+        from iwiki.agentlib.provider import configure_models
+        from iwiki.agentlib.tracing import install_tracing
+
+        configure_models(config)
+        install_tracing(config.layout.runs)
+
+    pipeline = LintPipeline(config)
+    outcome = await pipeline.run(semantic=semantic, categories=categories)
+
+    if not outcome.findings:
+        console.print("[bold green]✓[/] 没有发现问题。")
+    else:
+        severity_style = {"error": "red", "warning": "yellow", "info": "dim"}
+        for level in ("error", "warning", "info"):
+            group = outcome.report.by_severity(level)
+            if not group:
+                continue
+            console.print(
+                f"\n[bold {severity_style[level]}]{level.upper()}[/] ({len(group)})"
+            )
+            for finding in group:
+                marker = "[green]可自动修复[/] " if finding.auto_fixable else ""
+                target = finding.slug or "—"
+                console.print(f"  {marker}[cyan]{target}[/] [{finding.check}]")
+                console.print(f"    [dim]{finding.message}[/]")
+
+    health = outcome.health
+    console.print(
+        f"\n[bold]健康度[/] · 引用覆盖 {health.citation_coverage:.0%} · "
+        f"孤儿率 {health.orphan_rate:.0%} · 链接密度 {health.link_density:.1f} · "
+        f"未决矛盾 {health.open_contradictions} · 过期 {health.stale_rate:.0%}"
+    )
+    if outcome.recompile_queue:
+        console.print(
+            f"[yellow]⚠[/] {len(outcome.recompile_queue)} 页 schema_version 落后,可增量重编译。"
+        )
+    if outcome.cost_usd:
+        console.print(f"[dim]成本 ${outcome.cost_usd:.4f} · {outcome.duration_s:.0f}s[/]")
+
+    if not fix:
+        fixable = len(outcome.report.auto_fixable)
+        if fixable:
+            console.print(f"\n[dim]{fixable} 个问题可自动修复:加 --fix[/]")
+        return
+
+    results = pipeline.apply_fixes(outcome.findings, mode=mode, decided_by="cli")
+    applied = [result for result in results if result.applied]
+    console.print(f"\n[bold green]✓[/] 已修复 {len(applied)} 项:")
+    for result in applied:
+        console.print(f"  {result.check}: {result.slug or '—'} [dim]{result.detail}[/]")
+    skipped = [r for r in results if not r.applied and "whitelist" in r.detail]
+    if skipped:
+        console.print(
+            f"[dim]{len(skipped)} 项涉及内容语义,需人工审批 —— 自动修复白名单不含它们。[/]"
+        )
+
+
 def main() -> None:
     app()
 

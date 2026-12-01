@@ -353,24 +353,24 @@ async def upsert_page(
     _check_budget(context)
 
     if not is_valid_slug(slug):
-        return (
-            f"ERROR: invalid slug {slug!r}. Expected "
+        return context.tool_error(
+            f"invalid slug {slug!r}. Expected "
             "<source|entity|concept|synthesis>/<kebab-name>, ASCII lowercase."
         )
     try:
         _check_scope(context, slug)
     except ScopeViolation as exc:
-        return f"ERROR: {exc}"
+        return context.tool_error(str(exc))
 
     if not sources:
-        return (
-            "ERROR: `sources` is empty. Every page must be traceable to a specific "
+        return context.tool_error(
+            "`sources` is empty. Every page must be traceable to a specific "
             "location in raw/. Read the source, then cite the lines you used."
         )
 
     problems = _verify_sources(context, sources)
     if problems:
-        return "ERROR: provenance does not check out:\n" + "\n".join(f"- {p}" for p in problems)
+        return context.tool_error("provenance does not check out: " + "; ".join(problems))
 
     frontmatter = {
         "title": title,
@@ -389,7 +389,7 @@ async def upsert_page(
     try:
         page = context.repo.write_page(slug, frontmatter, body)
     except (PathViolation, MarkdownError) as exc:
-        return f"ERROR: {exc}"
+        return context.tool_error(str(exc))
 
     context.touched.add(slug)
     context.db.index_page(context.repo, page)
@@ -426,24 +426,20 @@ async def patch_page(
     try:
         _check_scope(context, slug)
     except ScopeViolation as exc:
-        return f"ERROR: {exc}"
+        return context.tool_error(str(exc))
 
     if not context.repo.page_exists(slug):
-        return f"ERROR: no such page: {slug}. Use upsert_page to create it."
+        return context.tool_error(f"no such page: {slug}. Use upsert_page to create it.")
 
     if add_sources:
         problems = _verify_sources(context, add_sources)
         if problems:
-            return "ERROR: provenance does not check out:\n" + "\n".join(
-                f"- {p}" for p in problems
-            )
+            return context.tool_error("provenance does not check out: " + "; ".join(problems))
 
     try:
         page = context.repo.patch_page(slug, old, new)
-    except PatchError as exc:
-        return f"ERROR: {exc}"
-    except (PathViolation, MarkdownError) as exc:
-        return f"ERROR: {exc}"
+    except (PatchError, PathViolation, MarkdownError) as exc:
+        return context.tool_error(str(exc))
 
     if add_sources:
         merged = list(dict.fromkeys([*page.frontmatter.sources, *add_sources]))
@@ -595,17 +591,25 @@ def _yaml_scalar(text: str) -> str:
 # Tool sets per role — the read/write separation, expressed as data
 # --------------------------------------------------------------------------- #
 
-READ_TOOLS = [read_raw, read_index, read_page, list_pages, search_wiki, grep_wiki, read_schema]
+READ_TOOLS = [read_raw, read_index, read_page, list_pages, search_wiki, grep_wiki]
 
 #: The analyst reads untrusted sources, so it gets **no write tool at all**
 #: (design §6.2 ①). This list is the defense; the prompt merely explains it.
+#:
+#: ``read_schema`` is deliberately absent. The rules the analyst must follow are
+#: already composed into its instructions from L3, and when the tool was
+#: available the model spent ten calls hunting the schema directory for an
+#: output-format file that does not exist before exhausting its token budget.
+#: A tool that only invites a wasteful search is worse than no tool.
 ANALYST_TOOLS = READ_TOOLS
 
+#: ``read_schema`` is absent here too: the pipeline inlines the page type's
+#: template into the editor's task, so the only reason to open the schema
+#: directory is to search it fruitlessly.
 EDIT_TOOLS = [
     read_page,
     read_raw,
     read_index,
-    read_schema,
     search_wiki,
     upsert_page,
     patch_page,

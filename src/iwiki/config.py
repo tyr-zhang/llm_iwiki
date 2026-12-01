@@ -58,12 +58,20 @@ class ModelTiers(BaseModel):
     librarian: str = DEFAULT_ANALYST_MODEL
     injection: str = DEFAULT_CHEAP_MODEL
 
+    api: Literal["auto", "responses", "chat_completions"] = "auto"
+    """Which OpenAI API surface to use. ``auto`` picks Chat Completions when a
+    custom OPENAI_BASE_URL is set (the surface every compatible gateway
+    implements) and the Responses API against OpenAI itself."""
+
     analyst_reasoning: Literal["minimal", "low", "medium", "high"] | None = "high"
     editor_reasoning: Literal["minimal", "low", "medium", "high"] | None = "medium"
 
-    max_output_tokens: int = 16000
-    """Generous by default: these models spend a large share of their budget on
-    reasoning tokens, and a truncated IngestPlan costs a whole retry."""
+    max_output_tokens: int = 32000
+    """Deliberately large. Reasoning tokens count against this limit, and the
+    model this was tuned against spends 5k-9k of them on even a modest analysis
+    task - a 16k budget left nothing for the actual answer and failed with
+    finish_reason='length' before emitting a single character. A truncated plan
+    costs a whole retry, so headroom is cheaper than frugality here."""
 
     price_in_per_mtok: dict[str, float] = Field(default_factory=dict)
     price_out_per_mtok: dict[str, float] = Field(default_factory=dict)
@@ -395,7 +403,11 @@ injection = "{injection}"
 
 analyst_reasoning = "high"
 editor_reasoning  = "medium"
-max_output_tokens = 16000
+max_output_tokens = 32000
+
+# "auto" = Chat Completions when OPENAI_BASE_URL is set, Responses otherwise.
+# Some gateways proxy /chat/completions correctly but fail on /responses.
+api = "auto"
 
 # USD per million tokens. Fill these in to make the cost panel meaningful;
 # unset models report $0.00 while still tracking token counts.

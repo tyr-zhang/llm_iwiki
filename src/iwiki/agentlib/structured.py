@@ -67,6 +67,77 @@ class GuardrailRejection(RuntimeError):
         self.stage = stage
 
 
+async def research_then_structure[ModelT: BaseModel](
+    research_agent: Agent[WikiContext],
+    structurer: Agent[WikiContext],
+    task: str,
+    context: WikiContext,
+    output_type: type[ModelT],
+    *,
+    max_turns: int = 14,
+    run_config: Any = None,
+    stage: str = "",
+) -> tuple[ModelT, str]:
+    """Investigate with tools, then convert the findings into a typed object.
+
+    Two calls instead of one, for a reason that is both practical and
+    principled.
+
+    **Practical:** on the gateway this was built against, sending
+    ``response_format: json_schema`` suppresses tool calling entirely —
+    measured, not assumed. Asked to read a file and summarize it, the model
+    returns ``{"summary": "I'll start by reading the requested file…"}`` and
+    never calls the tool. An agent cannot both research and emit a schema in
+    one pass, so the two jobs are separated.
+
+    **Principled:** this is the split the design already argues for (§4.2) —
+    separating "read the document" from "write the wiki" measurably improves
+    quality, because the model settles what it thinks before it has to commit
+    to a form. The structurer also has **no tools at all**, so it can only
+    reshape findings, never go gather more.
+
+    Returns ``(typed object, research notes)``. The notes are kept for the log
+    and the trace viewer: when a plan looks wrong, the question is what the
+    model actually read and concluded.
+    """
+    label = stage or research_agent.name
+
+    research = await run_agent(
+        research_agent, task, context, max_turns=max_turns, run_config=run_config, stage=label
+    )
+    notes = str(research.final_output or "").strip()
+    if not notes:
+        raise StructuredOutputError(
+            f"{label}: research phase produced no findings", attempts=1
+        )
+
+    structured = await run_structured(
+        structurer,
+        _structure_task(notes, output_type),
+        context,
+        output_type,
+        retries=2,
+        max_turns=2,
+        run_config=run_config,
+        stage=f"{label}:structure",
+    )
+    return structured, notes
+
+
+def _structure_task(notes: str, output_type: type[BaseModel]) -> str:
+    schema = json.dumps(output_type.model_json_schema(), ensure_ascii=False)[:6000]
+    return (
+        "把下面的调研记录转换成一个 JSON 对象。\n\n"
+        "**规则:**\n"
+        "- 只使用调研记录里已有的信息。**不要新增任何记录里没有的内容** ——\n"
+        "  你没有工具,无法核实,编出来的东西会在写入时被机械校验拒绝。\n"
+        "- 记录里缺某个字段的信息时,用空值/空数组,不要猜。\n"
+        "- 只输出 JSON 对象本身:不要代码块围栏,不要前后解释。\n\n"
+        f"**目标 JSON Schema:**\n```json\n{schema}\n```\n\n"
+        f"**调研记录:**\n\n{notes}\n"
+    )
+
+
 async def run_agent(
     agent: Agent[WikiContext],
     agent_input: Any,

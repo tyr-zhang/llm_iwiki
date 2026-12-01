@@ -18,7 +18,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from agents.tracing import TracingProcessor, add_trace_processor
+from agents.tracing import TracingProcessor, set_trace_processors
 
 __all__ = ["JsonlTraceProcessor", "install_tracing", "list_traces", "read_trace"]
 
@@ -135,12 +135,17 @@ _installed: set[str] = set()
 
 
 def install_tracing(runs_dir: Path) -> None:
-    """Register the JSONL processor once per directory."""
+    """Make the JSONL processor the *only* trace processor.
+
+    Replacing rather than appending is deliberate: the SDK installs a hosted
+    exporter by default, and a knowledge base's contents are the user's private
+    material. Nothing should leave the machine because tracing was switched on.
+    """
     key = str(runs_dir.resolve())
     if key in _installed:
         return
     runs_dir.mkdir(parents=True, exist_ok=True)
-    add_trace_processor(JsonlTraceProcessor(runs_dir))
+    set_trace_processors([JsonlTraceProcessor(runs_dir)])
     _installed.add(key)
 
 

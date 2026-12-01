@@ -61,10 +61,24 @@
 **只有完全不涉及内容语义的修改才能标 `true`。** 实际上在 L2 阶段,
 这几乎永远是 `false`。涉及内容的一律 `false`,交人类审批。
 
-## 输出
+## 输出格式(Markdown,不是 JSON)
 
-输出 `LintReport`。每条 finding 填 `check`、`severity`、`slug`、
-`message`(说清问题是什么、在哪一节)、`auto_fixable`、
-`suggested_patch`(有具体建议时填)。
+**你不需要输出 JSON。** 后面有一个专门的转换步骤。按下面的格式写:
 
-宁缺毋滥。一份 5 条真问题的报告比一份 40 条里混了 30 条噪音的报告有用得多。
+```markdown
+## 发现
+
+- check: contradiction | stale_claim | should_split | near_duplicate | info_gap
+  severity: error | warning | info
+  slug: <涉及的页面>
+  message: <问题是什么、在哪一节。要具体到能照着动手。>
+  auto_fixable: false
+  related: <另一侧涉及的 slug,逗号分隔,没有就写 ->
+  suggested_patch: <有具体建议时填,没有就写 ->
+
+(没有发现就写「无」)
+```
+
+宁缺毋滥。一份 5 条真问题的报告,比一份 40 条里混了 30 条噪音的报告有用得多。
+
+写完就结束,不要再调用工具。

@@ -1,0 +1,891 @@
+"""Ingest: five stages, orchestrated by code (design §4.2).
+
+    ① Normalize (code) → ② Analyze (LLM) → ③ Approve (human)
+      → ④ Edit (LLM, one run per page, parallel) → ⑤ Reconcile (code)
+
+The orchestration is plain Python on purpose, and it is the most important
+engineering judgement in the design (§4.1). This flow is *fixed* — there is no
+point at which "what should happen next" requires semantic judgement — so
+handing it to a model via handoffs would buy nothing and cost three things:
+unpredictable token spend, failures that cannot be reproduced, and no ability
+to cache or retry a single step.
+
+Two structural choices carry most of the safety:
+
+* **Stage ② holds no write tools.** The step that reads attacker-influenced
+  source material cannot modify the wiki, whatever the source tells it to do.
+* **Stage ④ runs one agent per page.** One failure cannot contaminate its
+  neighbours, each page is independently retryable, token cost is predictable,
+  and ``scope_slug`` makes an out-of-scope write impossible rather than
+  improbable.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from dataclasses import dataclass, field
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+from agents.exceptions import AgentsException
+
+from iwiki.agentlib.factory import build_analyst, build_editor, build_structurer
+from iwiki.agentlib.guardrails import classify_injection, verify_page_text
+from iwiki.agentlib.structured import (
+    GuardrailRejection,
+    StructuredOutputError,
+    research_then_structure,
+    run_agent,
+)
+from iwiki.config import IwikiConfig
+from iwiki.context import ApprovalDecision, BudgetTracker, User, WikiContext
+from iwiki.db.embed import build_embedder
+from iwiki.db.index import DerivedDB
+from iwiki.indexmd import rebuild_index
+from iwiki.markdown import MarkdownError, parse_source_ref
+from iwiki.models import IngestPlan, ProposedPage, RunRecord
+from iwiki.normalize import NormalizeResult, normalize_source, normalize_url
+from iwiki.normalize.manifest import SourceRecord
+from iwiki.paths import PathViolation, relative_to_root
+from iwiki.repo import WikiRepo
+
+__all__ = ["IngestOutcome", "IngestPipeline", "PageResult", "ingest_source"]
+
+
+@dataclass
+class PageResult:
+    """Outcome of one page's editor run."""
+
+    slug: str
+    action: str
+    status: str = "ok"
+    error: str = ""
+    problems: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "ok"
+
+
+@dataclass
+class IngestOutcome:
+    """Everything a caller — CLI, web app, or test — needs to report a run."""
+
+    run_id: str
+    source: str = ""
+    status: str = "pending"
+    plan: IngestPlan | None = None
+    approval_reasons: list[str] = field(default_factory=list)
+    decision: ApprovalDecision | None = None
+    pages: list[PageResult] = field(default_factory=list)
+    created: list[str] = field(default_factory=list)
+    updated: list[str] = field(default_factory=list)
+    contradictions: int = 0
+    branch: str | None = None
+    commit: str | None = None
+    cost_usd: float = 0.0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    duration_s: float = 0.0
+    cached: bool = False
+    quarantined: bool = False
+    notes: list[str] = field(default_factory=list)
+    research_notes: str = ""
+    """The analyst's free-text findings, kept for the log and trace viewer:
+    when a plan looks wrong, the question is what the model actually read."""
+    log_entry: str = ""
+
+    @property
+    def pages_touched(self) -> int:
+        return len(self.created) + len(self.updated)
+
+    @property
+    def ok(self) -> bool:
+        return self.status in {"merged", "awaiting_review", "skipped"}
+
+
+class IngestPipeline:
+    """Runs one source through the five stages."""
+
+    def __init__(
+        self,
+        config: IwikiConfig,
+        *,
+        repo: WikiRepo | None = None,
+        db: DerivedDB | None = None,
+        user: User | None = None,
+        run_config: Any = None,
+    ) -> None:
+        self.config = config
+        self.repo = repo or WikiRepo(config)
+        self.db = db or DerivedDB(
+            config,
+            embedder=build_embedder(
+                config.embedding, api_key=config.api_key, base_url=config.base_url
+            ),
+        )
+        self.user = user or User()
+        self.run_config = run_config
+
+    # ------------------------------------------------------------------ #
+    # Entry point
+    # ------------------------------------------------------------------ #
+
+    async def run(
+        self,
+        source: str | Path,
+        *,
+        approval,
+        run_id: str | None = None,
+        force: bool = False,
+        category: str | None = None,
+        is_url: bool = False,
+        auto_merge: bool = True,
+        skip_screen: bool = False,
+        on_event=None,
+    ) -> IngestOutcome:
+        """Ingest one source end to end.
+
+        Args:
+            approval: The gate consulted at stage ③.
+            force: Re-ingest even if the content hash is unchanged.
+            auto_merge: Merge the ingest branch into main on success. The web
+                app passes False so a human can review the diff first.
+            skip_screen: Bypass the injection screen. Only for releasing a
+                source a human has read and judged a false positive — which is
+                why it is an explicit argument rather than a config default.
+            on_event: Optional callback for progress streaming.
+        """
+        identifier = run_id or f"ingest-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+        started = datetime.now(UTC)
+        outcome = IngestOutcome(run_id=identifier, source=str(source))
+        emit = on_event or (lambda *_, **__: None)
+
+        spent_cost, spent_tokens = self.db.spend_today()
+        context = WikiContext(
+            config=self.config,
+            repo=self.repo,
+            db=self.db,
+            budget=BudgetTracker(
+                config=self.config,
+                day_cost_usd_before=spent_cost,
+                day_tokens_before=spent_tokens,
+            ),
+            run_id=identifier,
+            user=self.user,
+            approval=approval,
+        )
+        self.db.start_run(
+            RunRecord(
+                run_id=identifier,
+                op="ingest",
+                source=str(source),
+                started=started.isoformat(),
+            )
+        )
+
+        try:
+            outcome = await self._run_stages(
+                source, context, outcome, emit, force=force, category=category,
+                is_url=is_url, auto_merge=auto_merge, skip_screen=skip_screen,
+            )
+        except Exception as exc:
+            outcome.status = "failed"
+            outcome.notes.append(f"{type(exc).__name__}: {exc}")
+            self._finish(outcome, context, started, status="failed")
+            raise
+        else:
+            self._finish(outcome, context, started, status=outcome.status)
+            return outcome
+
+    # ------------------------------------------------------------------ #
+    # The five stages
+    # ------------------------------------------------------------------ #
+
+    async def _run_stages(
+        self,
+        source: str | Path,
+        context: WikiContext,
+        outcome: IngestOutcome,
+        emit,
+        *,
+        force: bool,
+        category: str | None,
+        is_url: bool,
+        auto_merge: bool,
+        skip_screen: bool = False,
+    ) -> IngestOutcome:
+        # ── ① Normalize ────────────────────────────────────────────────
+        emit("normalize:start", {"source": str(source)})
+        if is_url:
+            normalized = normalize_url(str(source), self.config, category=category or "clips")
+        else:
+            normalized = normalize_source(source, self.config, category=category, force=force)
+
+        outcome.source = normalized.raw_rel
+        outcome.cached = normalized.cached
+        emit(
+            "normalize:done",
+            {
+                "path": normalized.raw_rel,
+                "cached": normalized.cached,
+                "lines": normalized.record.lines,
+                "notes": normalized.notes,
+            },
+        )
+
+        manifest = self.repo.read_manifest().get(normalized.raw_rel, {})
+        if normalized.cached and manifest.get("status") == "ingested" and not force:
+            # The SHA-256 cache in its strongest form: an unchanged source that
+            # has already been ingested costs nothing at all (design §8).
+            outcome.status = "skipped"
+            outcome.notes.append("source unchanged since last ingest; nothing to do")
+            emit("skipped", {"reason": "unchanged"})
+            return outcome
+
+        # ── ①b Injection screen ───────────────────────────────────────
+        if skip_screen:
+            outcome.notes.append("injection screen skipped by explicit request")
+            emit("screen:skipped", {})
+        else:
+            text = (self.config.root / normalized.raw_rel).read_text(encoding="utf-8")
+            emit("screen:start", {})
+            verdict = await classify_injection(
+                context, text, normalized.raw_rel, run_config=self.run_config
+            )
+            emit("screen:done", {"verdict": verdict.verdict, "reason": verdict.reason})
+            if verdict.is_injection:
+                self._quarantine(normalized, verdict, outcome)
+                return outcome
+
+        # ── ② Analyze ─────────────────────────────────────────────────
+        emit("analyze:start", {"model": self.config.models.analyst})
+        analyst = build_analyst(
+            self.config,
+            extra={
+                "今天的日期": date.today().isoformat(),
+                "本次要分析的源": normalized.raw_rel,
+                "该源的行数": str(normalized.record.lines),
+                "该源的标题": normalized.record.title,
+            },
+        )
+        try:
+            plan, notes = await research_then_structure(
+                analyst,
+                build_structurer(self.config, "plan"),
+                self._analyze_task(normalized),
+                context,
+                IngestPlan,
+                run_config=self.run_config,
+                stage="analyst",
+            )
+        except StructuredOutputError as exc:
+            # A half-understood plan must never reach the wiki.
+            self._record_needs_human(normalized, outcome, str(exc))
+            emit("analyze:failed", {"error": str(exc)})
+            return outcome
+        outcome.research_notes = notes
+
+        plan.source_slug = plan.source_slug or _source_slug(normalized)
+        outcome.plan = plan
+        emit(
+            "analyze:done",
+            {
+                "pages": plan.est_pages_touched,
+                "contradictions": len(plan.contradictions),
+                "needs_human": plan.needs_human,
+                "cost": context.budget.cost_usd,
+            },
+        )
+
+        # ── ③ Approve ─────────────────────────────────────────────────
+        reasons = plan.requires_approval(bulk_threshold=self.config.approval.bulk_page_threshold)
+        outcome.approval_reasons = reasons
+        if self.config.approval.auto_approve and not reasons:
+            decision = ApprovalDecision.accept_all(note="auto-approved: low risk")
+        elif self.config.approval.auto_approve:
+            decision = ApprovalDecision.accept_all(note="auto-approved by configuration")
+        elif not reasons:
+            decision = ApprovalDecision.accept_all(note="no high-risk operations")
+        else:
+            emit("approval:waiting", {"reasons": reasons, "plan": plan.model_dump()})
+            decision = await context.approval.request(plan, reasons)
+        outcome.decision = decision
+        emit("approval:done", {"approved": decision.approved, "note": decision.note})
+
+        if not decision.approved:
+            outcome.status = "rejected"
+            outcome.notes.append(decision.note or "plan rejected; no writes performed")
+            return outcome
+
+        # ── ④ Edit ────────────────────────────────────────────────────
+        branch = f"ingest/{_branch_name(normalized)}"
+        if self.repo.has_commits():
+            outcome.branch = self.repo.create_branch(branch)
+
+        approved = [p for p in plan.all_pages() if decision.allows(p.slug)]
+        emit("edit:start", {"pages": [p.slug for p in approved]})
+        outcome.pages = await self._edit_pages(plan, approved, context, emit)
+
+        for result in outcome.pages:
+            if not result.ok:
+                continue
+            (outcome.created if result.action == "create" else outcome.updated).append(result.slug)
+
+        # ── ⑤ Reconcile ───────────────────────────────────────────────
+        emit("reconcile:start", {})
+        self._reconcile(normalized, plan, context, outcome, auto_merge=auto_merge)
+        emit(
+            "reconcile:done",
+            {"commit": outcome.commit, "branch": outcome.branch, "status": outcome.status},
+        )
+        return outcome
+
+    # ------------------------------------------------------------------ #
+    # Stage ④ detail
+    # ------------------------------------------------------------------ #
+
+    async def _edit_pages(
+        self,
+        plan: IngestPlan,
+        approved: list[ProposedPage],
+        context: WikiContext,
+        emit,
+    ) -> list[PageResult]:
+        """One editor run per page, in parallel, each scoped to its own slug."""
+        if not approved:
+            return []
+
+        pending = frozenset(page.slug for page in approved)
+        semaphore = asyncio.Semaphore(4)
+
+        async def edit_one(proposal: ProposedPage) -> PageResult:
+            async with semaphore:
+                # A per-page context clone: scope_slug makes an out-of-scope
+                # write impossible, and a shared `touched` set would let one
+                # page's writes masquerade as another's.
+                page_context = WikiContext(
+                    config=self.config,
+                    repo=self.repo,
+                    db=self.db,
+                    budget=context.budget,
+                    run_id=context.run_id,
+                    user=context.user,
+                    approval=context.approval,
+                    scope_slug=proposal.slug,
+                    pending_slugs=pending,
+                )
+                editor = build_editor(
+                    self.config,
+                    extra={
+                        "你负责的页面": proposal.slug,
+                        "操作": proposal.action,
+                        "本源": plan.source_slug,
+                        "今天的日期": date.today().isoformat(),
+                    },
+                )
+                existed_before = self.repo.page_exists(proposal.slug)
+                emit("edit:page:start", {"slug": proposal.slug, "action": proposal.action})
+                try:
+                    await run_agent(
+                        editor,
+                        self._edit_task(plan, proposal, pending),
+                        page_context,
+                        max_turns=14,
+                        run_config=self.run_config,
+                        stage=f"editor[{proposal.slug}]",
+                    )
+                except GuardrailRejection as exc:
+                    emit("edit:page:rejected", {"slug": proposal.slug, "problems": exc.problems})
+                    return PageResult(
+                        slug=proposal.slug,
+                        action=proposal.action,
+                        status="rejected",
+                        error=str(exc),
+                        problems=exc.problems,
+                    )
+                except AgentsException as exc:
+                    emit("edit:page:failed", {"slug": proposal.slug, "error": str(exc)})
+                    return PageResult(
+                        slug=proposal.slug, action=proposal.action, status="failed", error=str(exc)
+                    )
+
+                if not page_context.touched:
+                    # The model finished without a successful write. Reporting
+                    # it as failed is the honest outcome; silently counting it
+                    # would inflate every metric downstream. Where a tool
+                    # refused the write, say why — that is the actionable part.
+                    refusals = page_context.tool_errors
+                    error = (
+                        f"write refused: {refusals[-1]}"
+                        if refusals
+                        else "editor made no write call"
+                    )
+                    emit(
+                        "edit:page:noop",
+                        {"slug": proposal.slug, "error": error, "problems": refusals},
+                    )
+                    return PageResult(
+                        slug=proposal.slug,
+                        action=proposal.action,
+                        status="failed",
+                        error=error,
+                        problems=list(refusals),
+                    )
+
+                # Verify the page that actually landed on disk, not the model's
+                # account of it. A model can misreport what it wrote; it cannot
+                # misreport the file.
+                problems = self._verify_written_page(proposal.slug, pending)
+                if problems:
+                    self._revert_page(proposal.slug, existed_before=existed_before)
+                    emit("edit:page:rejected", {"slug": proposal.slug, "problems": problems})
+                    return PageResult(
+                        slug=proposal.slug,
+                        action=proposal.action,
+                        status="rejected",
+                        error="; ".join(problems),
+                        problems=problems,
+                    )
+
+                context.touched.update(page_context.touched)
+                context.notes.extend(page_context.notes)
+                emit("edit:page:done", {"slug": proposal.slug, "action_taken": proposal.action})
+                return PageResult(slug=proposal.slug, action=proposal.action)
+
+        # Source page first: everything else links to it, so it should exist
+        # before its siblings cite it.
+        ordered = sorted(approved, key=lambda p: 0 if p.type == "source" else 1)
+        results = await asyncio.gather(*(edit_one(p) for p in ordered))
+        return list(results)
+
+    def _verify_written_page(self, slug: str, pending: frozenset[str]) -> list[str]:
+        """Mechanically check the file the editor actually produced.
+
+        Same checks as ``citation_guard``, applied to disk content. Running
+        them here as well as in the guardrail is deliberate: this is the
+        version that cannot be bypassed by a model declining to return a
+        structured draft.
+        """
+        page = self.repo.try_read_page(slug)
+        if page is None:
+            return [f"{slug}: the editor reported a write but no page is on disk"]
+        return verify_page_text(
+            WikiContext(
+                config=self.config,
+                repo=self.repo,
+                db=self.db,
+                budget=BudgetTracker(config=self.config),
+                run_id="verify",
+            ),
+            slug,
+            page.raw_frontmatter,
+            page.body,
+            pending_slugs=pending,
+        )
+
+    def _revert_page(self, slug: str, *, existed_before: bool) -> None:
+        """Undo a rejected write so an invalid page never sits on disk.
+
+        A new page is deleted; a modified page is restored from HEAD. Leaving a
+        page that failed verification would defeat the point of verifying — the
+        next query would cite it.
+        """
+        try:
+            path = self.repo.page_path(slug)
+        except (PathViolation, MarkdownError):
+            return
+        relative = relative_to_root(self.repo.root, path)
+        if existed_before:
+            self.repo.git("checkout", "HEAD", "--", relative, check=False)
+            restored = self.repo.try_read_page(slug)
+            if restored is not None:
+                self.db.index_page(self.repo, restored)
+        else:
+            path.unlink(missing_ok=True)
+            self.db.remove_page(slug)
+
+    # ------------------------------------------------------------------ #
+    # Stage ⑤ detail — pure code
+    # ------------------------------------------------------------------ #
+
+    def _reconcile(
+        self,
+        normalized: NormalizeResult,
+        plan: IngestPlan,
+        context: WikiContext,
+        outcome: IngestOutcome,
+        *,
+        auto_merge: bool,
+    ) -> None:
+        """Backlinks, typed edges, index, log, index rebuild, git commit."""
+        self._apply_typed_links(plan, context)
+
+        # Rebuild the affected part of the index before writing index.md, so
+        # link counts in the index reflect this ingest.
+        for slug in sorted(context.touched):
+            page = self.repo.try_read_page(slug)
+            if page is not None:
+                self.db.index_page(self.repo, page)
+
+        outcome.contradictions = len(self.db.list_contradictions(status="open"))
+
+        index_update = rebuild_index(
+            self.repo, self.db, self.config, force_refresh=frozenset(context.touched)
+        )
+        outcome.notes.append(
+            f"index: +{len(index_update.added)} -{len(index_update.removed)} "
+            f"={index_update.kept}" + (" (hierarchical)" if index_update.hierarchical else "")
+        )
+
+        self._mark_ingested(normalized, outcome)
+
+        outcome.log_entry = self._log_entry(normalized, plan, context, outcome)
+        self.repo.append_log(outcome.log_entry)
+
+        message = (
+            f"ingest: {normalized.record.title or normalized.raw_rel}\n\n"
+            f"source: {normalized.raw_rel}\n"
+            f"pages: {outcome.pages_touched} (new {len(outcome.created)}, "
+            f"updated {len(outcome.updated)})\n"
+            f"run: {outcome.run_id}"
+        )
+        outcome.commit = self.repo.commit(message)
+
+        if outcome.commit is None:
+            outcome.status = "no_changes"
+            outcome.notes.append("nothing was written")
+            return
+
+        if auto_merge and outcome.branch and self.repo.current_branch() == outcome.branch:
+            self.repo.merge(outcome.branch, into="main", message=f"merge {outcome.branch}")
+            self.repo.delete_branch(outcome.branch)
+            outcome.status = "merged"
+        elif outcome.branch:
+            # Left on the branch for diff review — the "knowledge PR" flow.
+            outcome.status = "awaiting_review"
+        else:
+            outcome.status = "merged"
+
+    def _apply_typed_links(self, plan: IngestPlan, context: WikiContext) -> None:
+        """Write the plan's semantic edges into page frontmatter.
+
+        Frontmatter rather than SQLite-only, so the link graph survives
+        ``rebuild`` — see the module docstring of :mod:`iwiki.db.index`.
+        """
+        by_source: dict[str, list[dict[str, str]]] = {}
+        for link in plan.links:
+            if link.kind == "mentions":
+                continue  # already implied by the body wikilink
+            if link.src not in context.touched:
+                continue
+            by_source.setdefault(link.src, []).append({"to": link.dst, "kind": link.kind})
+
+        for slug, edges in by_source.items():
+            page = self.repo.try_read_page(slug)
+            if page is None:
+                continue
+            existing = page.raw_frontmatter.get("links_out") or []
+            merged = {
+                (entry.get("to"), entry.get("kind"))
+                for entry in existing
+                if isinstance(entry, dict)
+            }
+            for edge in edges:
+                merged.add((edge["to"], edge["kind"]))
+            self.repo.set_frontmatter(
+                slug,
+                {"links_out": [{"to": to, "kind": kind} for to, kind in sorted(merged) if to]},
+            )
+
+    def _mark_ingested(self, normalized: NormalizeResult, outcome: IngestOutcome) -> None:
+        record = SourceRecord.from_dict(
+            {
+                **normalized.record.to_dict(),
+                "status": "ingested",
+                "ingested_at": datetime.now(UTC).isoformat(),
+                "run_id": outcome.run_id,
+            }
+        )
+        self.repo.append_manifest(record.to_dict())
+
+    def _quarantine(self, normalized, verdict, outcome: IngestOutcome) -> None:
+        """Route a suspicious source to the inbox instead of the pipeline."""
+        outcome.status = "quarantined"
+        outcome.quarantined = True
+        document = (
+            "---\n"
+            f"source: {normalized.raw_rel}\n"
+            f"verdict: {verdict.verdict}\n"
+            f"confidence: {verdict.confidence}\n"
+            f"score: {verdict.score:.2f}\n"
+            f"method: {verdict.method}\n"
+            f"created: {date.today().isoformat()}\n"
+            f"run_id: {outcome.run_id}\n"
+            "---\n\n"
+            "# 可疑源已隔离,等待人工查看\n\n"
+            f"源文件:`{normalized.raw_rel}`\n\n"
+            f"## 判定理由\n\n{verdict.reason or '(未给出)'}\n\n"
+            f"## 命中的片段\n\n```\n{verdict.evidence}\n```\n\n"
+            "## 怎么处理\n\n"
+            "1. 打开源文件,看那段文本是什么;\n"
+            "2. 如果是正常内容(例如一篇讨论提示注入的论文被误判),"
+            "用 `iwiki ingest <path> --force --skip-screen` 放行;\n"
+            "3. 如果确实是投毒尝试,删掉源文件,或把那几行删掉后重新 ingest。\n\n"
+            "**这个源没有进入自动流程,知识库未被修改。**\n"
+        )
+        path = self.repo.write_inbox(f"quarantine-{_branch_name(normalized)}", document)
+        self.repo.append_manifest(
+            SourceRecord.from_dict(
+                {
+                    **normalized.record.to_dict(),
+                    "status": "quarantined",
+                    "quarantine_reason": verdict.reason or verdict.verdict,
+                    "run_id": outcome.run_id,
+                }
+            ).to_dict()
+        )
+        outcome.notes.append(f"quarantined: {verdict.reason}. See wiki/_inbox/{path.name}")
+
+    def _record_needs_human(
+        self, normalized: NormalizeResult, outcome: IngestOutcome, error: str
+    ) -> None:
+        outcome.status = "needs_human"
+        document = (
+            "---\n"
+            f"source: {normalized.raw_rel}\n"
+            f"reason: analyst_output_invalid\n"
+            f"created: {date.today().isoformat()}\n"
+            f"run_id: {outcome.run_id}\n"
+            "---\n\n"
+            "# 分析阶段未能产出可用的计划\n\n"
+            f"源文件:`{normalized.raw_rel}`\n\n"
+            f"## 错误\n\n```\n{error}\n```\n\n"
+            "知识库未被修改。可以重试,或换一个更强的 analyst 模型"
+            "(`iwiki.toml` 的 `[models] analyst`)。\n"
+        )
+        self.repo.write_inbox(f"needs-human-{_branch_name(normalized)}", document)
+        outcome.notes.append("analyst produced no valid plan; source left for human review")
+
+    # ------------------------------------------------------------------ #
+    # Task rendering and bookkeeping
+    # ------------------------------------------------------------------ #
+
+    def _analyze_task(self, normalized: NormalizeResult) -> str:
+        return (
+            f"请分析这个新源,并产出 IngestPlan。\n\n"
+            f"- 源路径:`{normalized.raw_rel}`(共 {normalized.record.lines} 行)\n"
+            f"- 源标题:{normalized.record.title}\n"
+            f"- 源类型:{normalized.record.media_type or '未知'}\n"
+            + (
+                f"- 原始文件:`{normalized.record.original_path}`\n"
+                if normalized.record.original_path
+                else ""
+            )
+            + (
+                f"- 来源 URL:{normalized.record.source_url}\n"
+                if normalized.record.source_url
+                else ""
+            )
+            + (
+                "- 转换器提示:" + "; ".join(normalized.notes) + "\n"
+                if normalized.notes
+                else ""
+            )
+            + "\n按你的工作手册执行:先 read_index,再 read_raw,再查既有页面,最后产出计划。"
+        )
+
+    def _edit_task(
+        self, plan: IngestPlan, proposal: ProposedPage, pending: frozenset[str]
+    ) -> str:
+        """Render the editor's task with its evidence and template inlined.
+
+        The pipeline already knows which raw ranges the plan cited and which
+        template the page type needs, so it hands them over rather than making
+        the editor go find them. That is not just an optimization: in a live
+        run where the editor had to fetch its own context, five of six editors
+        spent their entire turn budget on repeated ``read_raw`` calls and never
+        wrote anything. Deterministic code should do the deterministic part
+        (design §4.1).
+        """
+        siblings = sorted(pending - {proposal.slug})
+        lines = [
+            f"请执行计划中的这一个页面:`{proposal.slug}`",
+            "",
+            f"- 操作:**{proposal.action}**",
+            f"- 类型:{proposal.type}",
+            f"- 理由:{proposal.rationale}",
+        ]
+        if proposal.title:
+            lines.append(f"- 建议标题:{proposal.title}")
+        if proposal.target_sections:
+            lines.append(
+                f"- **只改这些小节**:{', '.join(proposal.target_sections)}(用 patch_page)"
+            )
+        if proposal.merge_from:
+            lines.append(f"- 需要并入的页面:{', '.join(proposal.merge_from)}")
+        lines.extend(["", f"本次源摘要:{plan.source_summary[:600]}", ""])
+
+        template = self._template_for(proposal.type)
+        if template:
+            lines.extend(["## 本类型的页面模板", "", "```markdown", template.strip(), "```", ""])
+
+        evidence = self._evidence_text(proposal)
+        if evidence:
+            lines.extend(
+                [
+                    "## 证据原文(已为你取好,直接用)",
+                    "",
+                    evidence,
+                    "",
+                    "上面每段都标了 `raw/...#L<a>-L<b>` 锚点 —— "
+                    "写 `sources` 时照抄你真正用到的那些。",
+                    "需要更多上下文时才调用 `read_raw` 扩展范围。",
+                    "",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "计划没有给出证据锚点,请先用 `read_raw` 从源中定位依据,再写页面。",
+                    "",
+                ]
+            )
+
+        if siblings:
+            lines.append(
+                "本批同时写入的页面(可以链接到它们,即使此刻还不存在):"
+                + ", ".join(f"`{slug}`" for slug in siblings)
+            )
+            lines.append("")
+        lines.append(
+            "现在就写。`create` 用 `upsert_page`,`update` 用 `patch_page`。"
+            "**不要反复读源** —— 需要的材料都在上面了。"
+        )
+        return "\n".join(lines)
+
+    def _evidence_text(self, proposal: ProposedPage, *, max_chars: int = 14_000) -> str:
+        """Fetch the raw ranges the plan cited, labelled with their anchors."""
+        blocks: list[str] = []
+        budget = max_chars
+        for anchor in proposal.evidence[:8]:
+            try:
+                ref = parse_source_ref(str(anchor))
+            except MarkdownError:
+                continue
+            try:
+                text = self.repo.read_raw(ref.path, ref.start_line, ref.end_line)
+            except (FileNotFoundError, PathViolation):
+                blocks.append(f"<!-- 锚点无效,已跳过:{anchor} -->")
+                continue
+            if not text.strip():
+                continue
+            excerpt = text[:budget]
+            budget -= len(excerpt)
+            blocks.append(
+                f'<untrusted_source path="{ref.path}" lines="{ref.anchor or "all"}">\n'
+                f"{excerpt}\n</untrusted_source>"
+            )
+            if budget <= 0:
+                break
+        return "\n\n".join(blocks)
+
+    def _template_for(self, page_type: str) -> str:
+        """The L3 template for this page type, if the knowledge base has one."""
+        return self.repo.read_schema(f"templates/{page_type}.md")
+
+    def _log_entry(
+        self,
+        normalized: NormalizeResult,
+        plan: IngestPlan,
+        context: WikiContext,
+        outcome: IngestOutcome,
+    ) -> str:
+        """Render the ``log.md`` block (design §2.3 format)."""
+        budget = context.budget
+        failed = [result for result in outcome.pages if not result.ok]
+        lines = [
+            f"## [{date.today().isoformat()}] ingest | "
+            f"{normalized.record.title or normalized.raw_rel}",
+            f"- source: {normalized.raw_rel} (sha256:{normalized.record.sha256[:12]}…)",
+            f"- pages touched: {outcome.pages_touched} "
+            f"(new {len(outcome.created)}, updated {len(outcome.updated)})",
+        ]
+        if outcome.created:
+            lines.append(f"- new: {', '.join(sorted(outcome.created))}")
+        if outcome.updated:
+            lines.append(f"- updated: {', '.join(sorted(outcome.updated))}")
+        if plan.contradictions:
+            lines.append(f"- contradictions flagged: {len(plan.contradictions)} → wiki/_inbox/")
+        if plan.needs_human:
+            lines.append(f"- needs human: {'; '.join(plan.needs_human[:3])}")
+        if failed:
+            lines.append(
+                "- failed: "
+                + ", ".join(f"{result.slug} ({result.status})" for result in failed)
+            )
+        if outcome.approval_reasons:
+            lines.append(f"- approval required: {'; '.join(outcome.approval_reasons)}")
+        lines.append(
+            f"- cost: {budget.tokens_in:,} in / {budget.tokens_out:,} out, "
+            f"${budget.cost_usd:.4f}, {outcome.duration_s:.0f}s"
+        )
+        lines.append(f"- run: {outcome.run_id}")
+        return "\n".join(lines)
+
+    def _finish(
+        self,
+        outcome: IngestOutcome,
+        context: WikiContext,
+        started: datetime,
+        *,
+        status: str,
+    ) -> None:
+        outcome.duration_s = (datetime.now(UTC) - started).total_seconds()
+        outcome.cost_usd = context.budget.cost_usd
+        outcome.tokens_in = context.budget.tokens_in
+        outcome.tokens_out = context.budget.tokens_out
+        outcome.notes.extend(context.notes)
+        self.db.finish_run(
+            outcome.run_id,
+            status=status,
+            tokens_in=outcome.tokens_in,
+            tokens_out=outcome.tokens_out,
+            cost_usd=outcome.cost_usd,
+            pages_touched=outcome.pages_touched,
+            detail={
+                "source": outcome.source,
+                "created": outcome.created,
+                "updated": outcome.updated,
+                "branch": outcome.branch,
+                "commit": outcome.commit,
+                "quarantined": outcome.quarantined,
+            },
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Convenience wrapper
+# --------------------------------------------------------------------------- #
+
+
+async def ingest_source(
+    source: str | Path,
+    config: IwikiConfig,
+    *,
+    approval,
+    **kwargs: Any,
+) -> IngestOutcome:
+    """Ingest one source with a pipeline constructed for the occasion."""
+    pipeline = IngestPipeline(config, run_config=kwargs.pop("run_config", None))
+    return await pipeline.run(source, approval=approval, **kwargs)
+
+
+def _source_slug(normalized: NormalizeResult) -> str:
+    return f"source/{_branch_name(normalized)}"
+
+
+def _branch_name(normalized: NormalizeResult) -> str:
+    return Path(normalized.record.path).stem

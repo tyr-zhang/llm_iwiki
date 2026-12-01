@@ -5,10 +5,22 @@ from ``schema/prompts/``, a model from config, a tool list, and guardrails.
 Nothing about *how the work proceeds* lives in an agent — that is the
 pipelines' job (design §4.1).
 
-The analyst is the one worth reading closely. It gets ``ANALYST_TOOLS``, which
-contains no write tool of any kind. The step that reads attacker-influenced
-source material is therefore physically incapable of modifying the wiki — not
-discouraged from it by a prompt, but unable to.
+Agents come in two shapes, and the split is load-bearing:
+
+* **Researchers** hold tools and return free text. They investigate.
+* **Structurers** hold *no tools* and return a typed object. They only reshape
+  what a researcher found — with no tools, a structurer physically cannot go
+  gather something the researcher did not verify.
+
+That separation is required on gateways where ``response_format: json_schema``
+suppresses tool calling (see
+:func:`iwiki.agentlib.structured.research_then_structure`), and it is
+independently the split design §4.2 argues improves quality.
+
+The analyst researcher is the one worth reading closely: it gets
+``ANALYST_TOOLS``, which contains no write tool of any kind. The step that
+reads attacker-influenced source material is therefore physically incapable of
+modifying the wiki — not discouraged from it by a prompt, but unable to.
 """
 
 from __future__ import annotations
@@ -16,14 +28,9 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from agents import Agent, ModelSettings
+from pydantic import BaseModel, Field
 
-from iwiki.agentlib.guardrails import (
-    budget_guard,
-    citation_guard,
-    frontmatter_guard,
-    injection_guard,
-    scope_guard,
-)
+from iwiki.agentlib.guardrails import budget_guard, citation_guard, injection_guard
 from iwiki.agentlib.tools import (
     ANALYST_TOOLS,
     EDIT_TOOLS,
@@ -43,39 +50,34 @@ __all__ = [
     "build_enricher",
     "build_librarian",
     "build_linter",
+    "build_structurer",
     "model_settings_for",
 ]
 
-from pydantic import BaseModel, Field
-
 
 class EditorOutput(BaseModel):
-    """What an editor run reports, so its write can be verified mechanically.
+    """What an editor write amounts to, assembled from disk after the run.
 
-    Fields are explicitly typed rather than carrying a free-form frontmatter
-    dict: a strict JSON schema is both what the SDK requires and what gives the
-    model the clearest target. ``frontmatter`` is a computed property, so the
-    guardrails can verify a header without it ever being a model-supplied blob.
+    Not a model-reported object. The pipeline reads the page back off disk and
+    builds this from the actual file, then verifies it — so the check runs
+    against what was really written, not against the model's account of it.
+    ``frontmatter`` is a computed property for the same reason: the header is
+    never a model-supplied blob.
     """
 
     slug: str
     body: str = ""
-    sources: list[str] = Field(
-        default_factory=list,
-        description="raw/ anchors actually used, e.g. raw/docs/a.md#L12-L40",
-    )
+    sources: list[str] = Field(default_factory=list)
     title: str = ""
     aliases: list[str] = Field(default_factory=list)
     confidence: Literal["high", "medium", "low"] = "medium"
     status: Literal["active", "stale", "contested", "draft"] = "active"
     action_taken: Literal["created", "patched", "merged", "skipped", "failed"] = "created"
-    notes: str = Field(
-        default="", description="What you could not source, or chose not to write."
-    )
+    notes: str = ""
 
     @property
     def frontmatter(self) -> dict[str, Any]:
-        """The header this write implies, for mechanical verification."""
+        """The header this page carries, for mechanical verification."""
         header: dict[str, Any] = {
             "sources": self.sources,
             "confidence": self.confidence,
@@ -102,8 +104,13 @@ def model_settings_for(
     return ModelSettings(**kwargs)
 
 
+# --------------------------------------------------------------------------- #
+# Researchers — tools, free text
+# --------------------------------------------------------------------------- #
+
+
 def build_analyst(config: IwikiConfig, *, extra: dict[str, str] | None = None):
-    """Stage ② of ingest: produce a plan, write nothing.
+    """Stage ② of ingest: investigate a source, write nothing.
 
     Read-only by construction. The highest reasoning effort goes here because
     the plan determines the quality of every page the editor stage then writes
@@ -114,28 +121,29 @@ def build_analyst(config: IwikiConfig, *, extra: dict[str, str] | None = None):
         instructions=load_schema_prompt("analyst", config, extra=extra),
         model=config.models.analyst,
         tools=list(ANALYST_TOOLS),
-        output_type=IngestPlan,
         input_guardrails=[budget_guard, injection_guard],
         model_settings=model_settings_for(config, reasoning=config.models.analyst_reasoning),
     )
 
 
 def build_editor(config: IwikiConfig, *, extra: dict[str, str] | None = None):
-    """Stage ④ of ingest: write exactly one page, from an approved plan."""
+    """Stage ④ of ingest: write exactly one page, from an approved plan.
+
+    Carries no ``output_type``: the write happens through tools, and the
+    pipeline verifies the resulting file rather than a self-report.
+    """
     return Agent[WikiContext](
         name="editor",
         instructions=load_schema_prompt("editor", config, extra=extra),
         model=config.models.editor,
         tools=list(EDIT_TOOLS),
-        output_type=EditorOutput,
         input_guardrails=[budget_guard],
-        output_guardrails=[citation_guard, frontmatter_guard, scope_guard],
         model_settings=model_settings_for(config, reasoning=config.models.editor_reasoning),
     )
 
 
 def build_librarian(config: IwikiConfig, *, extra: dict[str, str] | None = None):
-    """Query: navigate index-first, answer with citations.
+    """Query: navigate index-first and gather cited material.
 
     This is the one place where model-driven control flow is appropriate:
     which pages to read, and whether to go another hop, genuinely require
@@ -146,9 +154,7 @@ def build_librarian(config: IwikiConfig, *, extra: dict[str, str] | None = None)
         instructions=load_schema_prompt("query", config, extra=extra),
         model=config.models.librarian,
         tools=list(QUERY_TOOLS),
-        output_type=Answer,
         input_guardrails=[budget_guard],
-        output_guardrails=[citation_guard],
         model_settings=model_settings_for(config, reasoning=config.models.analyst_reasoning),
     )
 
@@ -160,7 +166,6 @@ def build_linter(config: IwikiConfig, *, extra: dict[str, str] | None = None):
         instructions=load_schema_prompt("lint", config, extra=extra),
         model=config.models.linter,
         tools=list(LINT_TOOLS),
-        output_type=LintReport,
         input_guardrails=[budget_guard],
         model_settings=model_settings_for(config, reasoning=config.models.analyst_reasoning),
     )
@@ -178,7 +183,52 @@ def build_enricher(config: IwikiConfig, *, extra: dict[str, str] | None = None):
         instructions=load_schema_prompt("lint", config, extra=extra),
         model=config.models.linter,
         tools=[*LINT_TOOLS, web_search],
-        output_type=LintReport,
         input_guardrails=[budget_guard, injection_guard],
         model_settings=model_settings_for(config, reasoning=config.models.editor_reasoning),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Structurers — no tools, typed output
+# --------------------------------------------------------------------------- #
+
+_STRUCTURER_ROLE = """你是一个格式转换器。
+
+你的唯一工作:把别人给你的调研记录,原样转换成指定 schema 的 JSON 对象。
+
+- **你没有任何工具。** 你不能读文件、不能检索、不能核实任何事。
+- 因此你**绝不能新增记录里没有的信息**。编出来的溯源和链接会在写入时
+  被机械校验拒绝,那一轮就白跑了。
+- 记录里没提到的字段,留空值或空数组。**留空是正确答案,猜不是。**
+- 只输出 JSON 对象。不要代码块围栏,不要任何解释文字。
+"""
+
+_STRUCTURED_TYPES: dict[str, type[BaseModel]] = {
+    "plan": IngestPlan,
+    "answer": Answer,
+    "lint": LintReport,
+}
+
+
+def build_structurer(
+    config: IwikiConfig,
+    kind: Literal["plan", "answer", "lint"],
+    *,
+    guardrails: bool = True,
+):
+    """A tool-less agent that turns research notes into a typed object.
+
+    Having no tools is the safety property, not an optimization: a structurer
+    can only reshape what was already found and verified, never reach out for
+    something new.
+    """
+    return Agent[WikiContext](
+        name=f"structurer:{kind}",
+        instructions=_STRUCTURER_ROLE,
+        model=config.models.editor,
+        tools=[],
+        output_type=_STRUCTURED_TYPES[kind],
+        input_guardrails=[budget_guard],
+        output_guardrails=[citation_guard] if (guardrails and kind == "answer") else [],
+        model_settings=model_settings_for(config, reasoning="low"),
     )

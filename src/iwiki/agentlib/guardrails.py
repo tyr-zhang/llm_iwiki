@@ -135,7 +135,7 @@ async def citation_guard(
             getattr(output, "slug", "") or "",
             dict(frontmatter or {}),
             str(body),
-            pending_slugs=frozenset(context.touched),
+            pending_slugs=context.pending_slugs | frozenset(context.touched),
         )
 
     citations = getattr(output, "citations", None)

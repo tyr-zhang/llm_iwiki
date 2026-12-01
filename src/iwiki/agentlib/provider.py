@@ -20,6 +20,7 @@ these tests would not pass.
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -33,7 +34,6 @@ from agents import (
     RunConfig,
     set_default_openai_api,
     set_default_openai_client,
-    set_tracing_disabled,
 )
 from agents.items import ModelResponse, TResponseInputItem, TResponseStreamEvent
 from agents.models.interface import ModelTracing
@@ -63,14 +63,21 @@ _configured: dict[str, bool] = {}
 def configure_models(config: IwikiConfig, *, api: str | None = None) -> None:
     """Point the SDK at the configured endpoint.
 
-    Tracing export to OpenAI's collector is switched off unconditionally. iwiki
-    writes its own traces to ``.iwiki/runs/`` (see :mod:`iwiki.agentlib.tracing`),
-    and a knowledge base's contents are the user's private material — shipping
-    spans to a third party is not something to do by default.
+    The Responses API is the SDK's native path and the right default against
+    OpenAI itself. Against a third-party gateway it frequently is not: the one
+    this was built for fails with ``[SSL] record layer failure`` on
+    ``/responses`` while serving ``/chat/completions`` correctly. So when a
+    custom ``OPENAI_BASE_URL`` is set, Chat Completions is the default — the
+    conservative choice, since every OpenAI-compatible gateway implements it.
+    Override with ``[models] api`` in ``iwiki.toml`` or ``IWIKI_MODELS__API``.
+
+    Tracing is left *enabled* but its processors are replaced by
+    :func:`iwiki.agentlib.tracing.install_tracing`, which writes spans to
+    ``.iwiki/runs/`` and drops the hosted exporter. Disabling tracing outright
+    would also silence the local trace, and the local trace is the only
+    effective way to debug the L3 schema.
     """
     from openai import AsyncOpenAI
-
-    set_tracing_disabled(True)
 
     key = config.api_key
     if not key:
@@ -83,14 +90,12 @@ def configure_models(config: IwikiConfig, *, api: str | None = None) -> None:
     client = AsyncOpenAI(api_key=key, base_url=base_url) if base_url else AsyncOpenAI(api_key=key)
     set_default_openai_client(client, use_for_tracing=False)
 
-    # Default to the Responses API, which the SDK is built around. Gateways that
-    # only proxy /chat/completions can switch via IWIKI_OPENAI_API=chat_completions.
-    import os
-
-    selected = api or os.environ.get("IWIKI_OPENAI_API", "responses")
+    selected = api or config.models.api
+    if selected == "auto":
+        selected = "chat_completions" if base_url else "responses"
     if selected in {"responses", "chat_completions"}:
         set_default_openai_api(selected)  # type: ignore[arg-type]
-    _configured["done"] = True
+    _configured["api"] = selected
 
 
 def build_model(model_name: str, *, use_chat_completions: bool = False) -> Model:
@@ -140,16 +145,31 @@ def tool_turn(*calls: tuple[str, dict[str, Any]], **kwargs: Any) -> FakeTurn:
 class FakeModel(Model):
     """Replays scripted turns in order, recording what it was asked.
 
-    When the script runs out it repeats its last turn rather than raising, so a
-    test that under-specifies a script fails on the assertion it cares about
-    instead of on a confusing ``StopIteration`` from deep inside the runner.
+    Turns can be routed by input content. That is not a convenience: stage ④
+    runs one editor per page *in parallel*, all against the same model name, so
+    a single ordered queue would be consumed in nondeterministic interleaving.
+    Routing on the page slug in the task text lets a test script each page
+    independently and still exercise the real concurrent path.
+
+    When a script runs out it repeats its last turn rather than raising, so an
+    under-specified script fails on the assertion a test cares about instead of
+    on a confusing ``StopIteration`` from inside the runner.
     """
 
-    def __init__(self, turns: Sequence[FakeTurn], *, name: str = "fake") -> None:
-        if not turns:
-            raise ValueError("FakeModel needs at least one turn")
+    def __init__(
+        self,
+        turns: Sequence[FakeTurn],
+        *,
+        name: str = "fake",
+        routes: dict[str, Sequence[FakeTurn]] | None = None,
+    ) -> None:
+        if not turns and not routes:
+            raise ValueError("FakeModel needs at least one turn or route")
         self._turns = list(turns)
         self._index = 0
+        self._routes = {key: list(value) for key, value in (routes or {}).items()}
+        self._route_index: dict[str, int] = dict.fromkeys(self._routes, 0)
+        self._lock = threading.Lock()
         self.name = name
         self.calls: list[dict[str, Any]] = []
         """One entry per invocation: instructions, input, and offered tool names.
@@ -166,6 +186,22 @@ class FakeModel(Model):
 
     def all_offered_tools(self) -> set[str]:
         return {name for call in self.calls for name in call["tools"]}
+
+    def _next_turn(self, conversation: str) -> FakeTurn:
+        with self._lock:
+            for key, turns in self._routes.items():
+                if key in conversation:
+                    position = self._route_index[key]
+                    self._route_index[key] = position + 1
+                    return turns[min(position, len(turns) - 1)]
+            if not self._turns:
+                raise AssertionError(
+                    f"FakeModel({self.name}) has no unrouted script, and no route "
+                    f"matched. Routes: {sorted(self._routes)}"
+                )
+            position = self._index
+            self._index = position + 1
+            return self._turns[min(position, len(self._turns) - 1)]
 
     # -- Model interface ---------------------------------------------------- #
 
@@ -184,6 +220,7 @@ class FakeModel(Model):
         prompt: Any = None,
         **_: Any,
     ) -> ModelResponse:
+        conversation = json.dumps(input, default=str, ensure_ascii=False)
         self.calls.append(
             {
                 "instructions": system_instructions or "",
@@ -193,15 +230,15 @@ class FakeModel(Model):
             }
         )
 
-        turn = self._turns[min(self._index, len(self._turns) - 1)]
-        self._index += 1
+        turn = self._next_turn(conversation)
+        sequence = len(self.calls)
 
         output: list[Any] = []
         for index, (tool_name, arguments) in enumerate(turn.tool_calls):
             output.append(
                 ResponseFunctionToolCall(
-                    id=f"ft_{self._index}_{index}",
-                    call_id=f"call_{self._index}_{index}",
+                    id=f"ft_{sequence}_{index}",
+                    call_id=f"call_{sequence}_{index}",
                     name=tool_name,
                     arguments=json.dumps(arguments, ensure_ascii=False),
                     type="function_call",
@@ -210,7 +247,7 @@ class FakeModel(Model):
         if turn.text is not None:
             output.append(
                 ResponseOutputMessage(
-                    id=f"msg_{self._index}",
+                    id=f"msg_{sequence}",
                     role="assistant",
                     status="completed",
                     type="message",
@@ -228,7 +265,7 @@ class FakeModel(Model):
                 output_tokens=turn.tokens_out,
                 total_tokens=turn.tokens_in + turn.tokens_out,
             ),
-            response_id=f"resp_{self._index}",
+            response_id=f"resp_{sequence}",
         )
 
     async def stream_response(
@@ -262,15 +299,26 @@ class FakeModelProvider(ModelProvider):
         scripts: dict[str, Sequence[FakeTurn]] | None = None,
         *,
         default: Sequence[FakeTurn] | None = None,
+        routes: dict[str, Sequence[FakeTurn]] | None = None,
     ) -> None:
+        """
+        Args:
+            scripts: Ordered turns per model name.
+            default: Turns for a model name with no script.
+            routes: Turns selected by a substring of the conversation — the way
+                to script parallel per-page editor runs deterministically.
+        """
         self._scripts = {name: list(turns) for name, turns in (scripts or {}).items()}
         self._default = list(default or [text_turn("{}")])
+        self._routes = {key: list(value) for key, value in (routes or {}).items()}
         self.models: dict[str, FakeModel] = {}
 
     def get_model(self, model_name: str | None) -> Model:
         key = model_name or "default"
         if key not in self.models:
-            self.models[key] = FakeModel(self._scripts.get(key, self._default), name=key)
+            self.models[key] = FakeModel(
+                self._scripts.get(key, self._default), name=key, routes=self._routes
+            )
         return self.models[key]
 
     def model(self, model_name: str) -> FakeModel:

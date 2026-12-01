@@ -244,6 +244,13 @@ class WikiContext:
     touched: set[str] = field(default_factory=set)
     """Slugs written during this run, for the log entry and the reconcile step."""
 
+    pending_slugs: frozenset[str] = frozenset()
+    """Every page the approved batch will write. A link to a sibling in the
+    same ingest is legitimate even though the target does not exist on disk
+    yet, so ``citation_guard`` consults this rather than treating it as dead.
+    Scoped to the *approved* set: a link to a page the human rejected is dead,
+    and should be refused."""
+
     pages_read: list[str] = field(default_factory=list)
     """Read trail, used for query read-budget enforcement and trace replay."""
 
@@ -251,6 +258,13 @@ class WikiContext:
     """Raw paths the injection classifier flagged."""
 
     notes: list[str] = field(default_factory=list)
+
+    tool_errors: list[str] = field(default_factory=list)
+    """Refusals returned by write tools. A tool reports its error to the model
+    so it can correct course, but the human needs it too: "the editor made no
+    write call" is far less useful than "the editor cited a file that does not
+    exist"."""
+
     started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
     @property
@@ -259,3 +273,8 @@ class WikiContext:
 
     def note(self, message: str) -> None:
         self.notes.append(message)
+
+    def tool_error(self, message: str) -> str:
+        """Record a tool refusal and return it for the model to read."""
+        self.tool_errors.append(message)
+        return f"ERROR: {message}"

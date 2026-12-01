@@ -87,6 +87,76 @@ def category_for(path: Path | str, *, default: str = "docs") -> str:
     return _CATEGORY_BY_SUFFIX.get(suffix, default)
 
 
+def _locate(source: Path | str, config: IwikiConfig) -> Path:
+    """Resolve a source reference to a real file.
+
+    Accepts a filesystem path (``~/Downloads/paper.pdf``) or a repo-relative
+    one (``raw/docs/paper.md``). Both forms occur naturally: a human drops a
+    file in from anywhere, while the web app and the re-ingest path refer to
+    sources by the repo-relative name the manifest records.
+    """
+    candidate = Path(source).expanduser()
+    if candidate.is_file():
+        return candidate
+    if not candidate.is_absolute():
+        in_repo = (config.root / candidate).resolve()
+        if in_repo.is_file():
+            return in_repo
+    raise ConversionError(f"not a file: {source}")
+
+
+def _raw_relative(path: Path, config: IwikiConfig) -> str | None:
+    """Repo-relative path if *path* already lives under ``raw/``, else None."""
+    try:
+        return f"raw/{path.resolve().relative_to(config.layout.raw.resolve()).as_posix()}"
+    except ValueError:
+        return None
+
+
+def _register_in_place(
+    origin: Path,
+    raw_rel: str,
+    content_hash: str,
+    config: IwikiConfig,
+    repo: WikiRepo,
+    *,
+    force: bool,
+    source_url: str | None,
+) -> NormalizeResult:
+    """Record an already-normalized source without touching the file.
+
+    The file is left byte-for-byte as the human left it, so its line numbers —
+    which are the citation anchors — stay stable across re-ingests, and the
+    content hash actually caches.
+    """
+    existing = repo.read_manifest().get(raw_rel)
+    if not force and existing and existing.get("original_sha256") == content_hash:
+        return NormalizeResult(
+            record=SourceRecord.from_dict(existing), markdown_path=origin, cached=True
+        )
+
+    text = origin.read_text(encoding="utf-8", errors="replace")
+    record = SourceRecord(
+        path=raw_rel,
+        sha256=content_hash,
+        status="normalized",
+        original_path=raw_rel,
+        original_sha256=content_hash,
+        title=guess_title(text) or origin.stem,
+        category=Path(raw_rel).parent.name or "docs",
+        source_url=source_url,
+        media_type=(
+            "text/markdown" if origin.suffix.lower() in {".md", ".markdown"} else "text/plain"
+        ),
+        bytes=len(text.encode("utf-8")),
+        lines=len(text.splitlines()),
+        normalizer="in-place",
+        notes=["source was already under raw/; left unmodified"],
+    )
+    repo.append_manifest(record.to_dict())
+    return NormalizeResult(record=record, markdown_path=origin, cached=False)
+
+
 def _convert(path: Path, *, config: IwikiConfig, url: str | None) -> Converted:
     suffix = path.suffix.lower()
     if suffix == ".pdf":
@@ -130,9 +200,7 @@ def normalize_source(
         A :class:`NormalizeResult`; ``cached=True`` means nothing was converted
         because the bytes were unchanged.
     """
-    origin = Path(source).expanduser()
-    if not origin.is_file():
-        raise ConversionError(f"not a file: {source}")
+    origin = _locate(source, config)
 
     size_mb = origin.stat().st_size / (1024 * 1024)
     if size_mb > config.normalize.max_source_mb:
@@ -143,6 +211,17 @@ def normalize_source(
 
     repo = WikiRepo(config)
     original_hash = sha256_file(origin)
+
+    # A source that already lives under raw/ is already in its final home. Do
+    # not rewrite it: raw/ is human-owned, and prepending a provenance header
+    # would both mutate their file and shift every citation anchor that points
+    # into it. Register it as-is instead.
+    in_place = _raw_relative(origin, config)
+    if in_place is not None and origin.suffix.lower() in {".md", ".markdown", ".txt", ".text"}:
+        return _register_in_place(
+            origin, in_place, original_hash, config, repo, force=force, source_url=source_url
+        )
+
     bucket = category or category_for(origin)
     base = slug or slugify(origin.stem, fallback=origin.stem)
 

@@ -248,7 +248,13 @@ class WikiRepo:
         return True
 
     def rename_page(self, old_slug: str, new_slug: str) -> Page:
-        """Move a page, keeping git history via ``git mv``."""
+        """Move a page, keeping git history via ``git mv``.
+
+        The old slug is recorded as an alias. Links elsewhere in the wiki still
+        point at it, and without the alias every one of them becomes a dead
+        link that lint can report but not repair — with it, the redirect is
+        mechanical and lands in the auto-fix whitelist.
+        """
         source = self.page_path(old_slug)
         target = self.page_path(new_slug)
         if not source.is_file():
@@ -260,7 +266,12 @@ class WikiRepo:
             self.git("mv", str(source), str(target))
         except GitError:
             source.rename(target)  # not yet tracked by git
-        return self.set_frontmatter(new_slug, {"slug": new_slug})
+
+        page = self._load_page(target, new_slug)
+        aliases = [str(item) for item in (page.raw_frontmatter.get("aliases") or [])]
+        if old_slug not in aliases:
+            aliases.append(old_slug)
+        return self.set_frontmatter(new_slug, {"slug": new_slug, "aliases": aliases})
 
     # ------------------------------------------------------------------ #
     # Raw layer — read only, always
