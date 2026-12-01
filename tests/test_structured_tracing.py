@@ -276,3 +276,43 @@ async def test_pipeline_writes_a_replayable_trace(config, seeded, db) -> None:
     write_raw(seeded, "docs/t.md", "第一行\n第二行\n第三行\n")
     install_tracing(config.layout.runs)
     assert config.layout.runs.is_dir()
+
+
+def test_configuring_models_removes_the_hosted_exporter(config, monkeypatch) -> None:
+    """Spans must never leave the machine just because a model was configured.
+
+    The SDK installs a hosted exporter by default. A knowledge base is the
+    user's private material — page bodies, source excerpts and tool arguments
+    all appear in spans — and the only visible sign of the leak is a
+    ``Tracing client error 401`` line, and only if the key happens not to work
+    there.
+    """
+    from agents.tracing import get_trace_provider
+
+    import iwiki.agentlib.tracing as tracing_module
+    from iwiki.agentlib.provider import configure_models
+
+    monkeypatch.setattr(tracing_module, "_installed", set())
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-placeholder")
+    configure_models(config)
+
+    processors = get_trace_provider()._multi_processor._processors
+    assert not processors, "no exporter may remain after configure_models"
+
+
+def test_install_tracing_survives_a_later_configure(config, monkeypatch, tmp_path) -> None:
+    """Call order must not silently drop the local trace."""
+    from agents.tracing import get_trace_provider
+
+    import iwiki.agentlib.tracing as tracing_module
+    from iwiki.agentlib.provider import configure_models
+    from iwiki.agentlib.tracing import JsonlTraceProcessor, install_tracing
+
+    monkeypatch.setattr(tracing_module, "_installed", set())
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-placeholder")
+
+    install_tracing(tmp_path)
+    configure_models(config)
+
+    processors = get_trace_provider()._multi_processor._processors
+    assert any(isinstance(p, JsonlTraceProcessor) for p in processors)

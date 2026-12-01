@@ -134,6 +134,21 @@ def _clip(value: Any) -> Any:
 _installed: set[str] = set()
 
 
+def disable_hosted_export() -> None:
+    """Remove the SDK's hosted trace exporter, unless local tracing is already on.
+
+    Called from :func:`iwiki.agentlib.provider.configure_models`, because the
+    exporter is installed by default and a knowledge base's contents are the
+    user's private material. Without this, merely configuring a model sends
+    spans — page bodies, source excerpts, tool arguments — to a third party,
+    and the only visible sign is a ``Tracing client error 401`` line if the
+    key happens not to work there.
+    """
+    if _installed:
+        return
+    set_trace_processors([])
+
+
 def install_tracing(runs_dir: Path) -> None:
     """Make the JSONL processor the *only* trace processor.
 

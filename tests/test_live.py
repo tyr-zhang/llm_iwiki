@@ -23,10 +23,19 @@ from iwiki.context import AutoApproveGate
 from iwiki.pipelines.ingest import IngestPipeline
 from iwiki.pipelines.query import QueryPipeline
 
+# Captured at import time, before conftest's autouse fixture replaces the
+# credentials with offline placeholders. Reading them inside a fixture would
+# pick up the placeholder and every live test would fail on a 401.
+REAL_CREDENTIALS = {
+    name: os.environ.get(name)
+    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL")
+    if os.environ.get(name)
+}
+
 pytestmark = [
     pytest.mark.live,
     pytest.mark.skipif(
-        not os.environ.get("OPENAI_API_KEY"),
+        "OPENAI_API_KEY" not in REAL_CREDENTIALS,
         reason="needs OPENAI_API_KEY",
     ),
 ]
@@ -45,11 +54,9 @@ SHORT_SOURCE = """# 单写者队列
 
 @pytest.fixture(autouse=True)
 def _live_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Restore the real credentials the offline fixture deliberately removes."""
-    for name in ("OPENAI_API_KEY", "OPENAI_BASE_URL"):
-        value = os.environ.get(name)
-        if value:
-            monkeypatch.setenv(name, value)
+    """Put the real credentials back for the duration of a live test."""
+    for name, value in REAL_CREDENTIALS.items():
+        monkeypatch.setenv(name, value)
 
 
 async def test_gateway_reachable(config) -> None:

@@ -69,13 +69,19 @@ def configure_models(config: IwikiConfig, *, api: str | None = None) -> None:
     conservative choice, since every OpenAI-compatible gateway implements it.
     Override with ``[models] api`` in ``iwiki.toml`` or ``IWIKI_MODELS__API``.
 
-    Tracing is left *enabled* but its processors are replaced by
-    :func:`iwiki.agentlib.tracing.install_tracing`, which writes spans to
-    ``.iwiki/runs/`` and drops the hosted exporter. Disabling tracing outright
-    would also silence the local trace, and the local trace is the only
-    effective way to debug the L3 schema.
+    Tracing stays *enabled* — the local trace is the only effective way to
+    debug the L3 schema, so switching it off wholesale would cost too much —
+    but the hosted exporter is removed here, and
+    :func:`iwiki.agentlib.tracing.install_tracing` replaces it with a JSONL
+    writer under ``.iwiki/runs/``.
     """
     from openai import AsyncOpenAI
+
+    from iwiki.agentlib.tracing import disable_hosted_export
+
+    # Before anything else: the SDK ships spans to a hosted collector by
+    # default, and this knowledge base is the user's private material.
+    disable_hosted_export()
 
     key = config.api_key
     if not key:
