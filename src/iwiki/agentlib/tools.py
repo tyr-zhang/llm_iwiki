@@ -497,8 +497,8 @@ async def flag_contradiction(
         f"suggested_resolution: {_yaml_scalar(suggested_resolution)}\n"
         "---\n\n"
         f"# 矛盾待裁决\n\n"
-        f"## [[{page_a}]] 的说法\n\n{claim_a}\n\n"
-        f"## [[{page_b}]] 的说法\n\n{claim_b}\n\n"
+        f"## {_as_reference(page_a)} 的说法\n\n{claim_a}\n\n"
+        f"## {_as_reference(page_b)} 的说法\n\n{claim_b}\n\n"
         f"## 证据\n\n" + "".join(f"- `{item}`\n" for item in evidence) + "\n"
         f"## 智能体的建议\n\n{suggested_resolution or '(无)'}\n\n"
         "---\n\n"
@@ -579,6 +579,16 @@ def _parse_typed_links(entries: list[str]) -> list[dict[str, str]]:
         kind = kind if kind in valid else "mentions"
         parsed.append({"to": target.strip(), "kind": kind})
     return parsed
+
+
+def _as_reference(target: str) -> str:
+    """Render a contradiction's side as a link only if it is a real page slug.
+
+    A source-level conflict names a ``raw/`` path, and wrapping that in
+    ``[[...]]`` would render as a dead link in the reading view — pointing the
+    reader at a page that by definition does not exist.
+    """
+    return f"[[{target}]]" if is_valid_slug(target) else f"`{target}`"
 
 
 def _yaml_scalar(text: str) -> str:

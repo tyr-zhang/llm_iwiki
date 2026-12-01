@@ -21,8 +21,14 @@ from iwiki.agentlib.guardrails import (
     scope_guard,
     verify_page_text,
 )
-from iwiki.agentlib.provider import FakeModelProvider, fake_run_config, json_turn, tool_turn
-from iwiki.agentlib.structured import GuardrailRejection, run_structured
+from iwiki.agentlib.provider import (
+    FakeModelProvider,
+    fake_run_config,
+    json_turn,
+    text_turn,
+    tool_turn,
+)
+from iwiki.agentlib.structured import GuardrailRejection, run_agent, run_structured
 from iwiki.agentlib.tools import ANALYST_TOOLS, EDIT_TOOLS, QUERY_TOOLS
 from iwiki.context import BudgetTracker
 from iwiki.models import Answer, Citation, IngestPlan
@@ -555,3 +561,44 @@ def test_real_missing_page_still_reads_as_missing(ctx, seeded) -> None:
         "见 [[concept/genuinely-absent|某页]]。",
     )
     assert problems == ["link points at a page that does not exist: [[concept/genuinely-absent]]"]
+
+
+async def test_source_level_contradiction_does_not_render_a_dead_link(ctx, seeded) -> None:
+    """A conflict can name a raw/ path, which is not a page.
+
+    Wrapping it in [[...]] would point the reader at a page that by definition
+    does not exist — in the inbox, the one place a human is meant to go read.
+    """
+    write_raw(seeded, "docs/new.md", "a\nb\nc\n")
+    ctx.scope_slug = "concept/knowledge-compilation"
+    provider = FakeModelProvider(
+        {
+            "hy4": [
+                tool_turn(
+                    (
+                        "flag_contradiction",
+                        {
+                            "page_a": "concept/knowledge-compilation",
+                            "page_b": "raw/docs/karpathy-llm-wiki.md",
+                            "claim_a": "摘要说 A",
+                            "claim_b": "正文说 B",
+                            "evidence": ["raw/docs/karpathy-llm-wiki.md#L3"],
+                            "suggested_resolution": "核对版本。",
+                        },
+                    )
+                ),
+                text_turn("已记录矛盾。"),
+            ]
+        }
+    )
+    await run_agent(
+        build_editor(ctx.config), "记录矛盾", ctx, run_config=fake_run_config(provider)
+    )
+
+    recorded = next(
+        path for path in seeded.list_inbox() if path.name.startswith("contradiction-")
+    )
+    body = recorded.read_text(encoding="utf-8")
+    assert "[[concept/knowledge-compilation]]" in body
+    assert "[[raw/docs/karpathy-llm-wiki.md]]" not in body
+    assert "`raw/docs/karpathy-llm-wiki.md`" in body
