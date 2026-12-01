@@ -342,7 +342,7 @@ def test_resolving_a_contradiction_clears_the_metric(indexed: DerivedDB) -> None
     )
     identifier = indexed.upsert_contradiction(contradiction)
     assert indexed.health().open_contradictions == 1
-    assert indexed.resolve_contradiction(identifier, by="tyrzhang")
+    assert indexed.resolve_contradiction(identifier, by="test-reviewer")
     assert indexed.health().open_contradictions == 0
 
 

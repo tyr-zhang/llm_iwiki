@@ -52,7 +52,7 @@ _KB_GITIGNORE = """# Derived state — deletable at any time, rebuilt from the M
 
 _KB_README = """# {name}
 
-一个由 [iwiki](https://github.com/tyrzhang/llm_iwiki) 维护的知识库。
+一个由 [iwiki](https://github.com/tyr-zhang/llm_iwiki) 维护的知识库。
 
 ```
 raw/      L1 你拥有的源材料。智能体只读 —— 这是所有溯源的信任根基。
