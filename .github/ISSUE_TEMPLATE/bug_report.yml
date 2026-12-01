@@ -1,0 +1,48 @@
+name: Bug report
+description: Something does not work as documented
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. **Do not include API keys, private source material,
+        or personal data.** Redact logs before pasting. Security issues go through
+        SECURITY.md, not here.
+  - type: input
+    id: version
+    attributes:
+      label: iwiki version or commit
+      placeholder: "0.1.0 or a commit hash"
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. uv run iwiki init ...
+        2. uv run iwiki ingest ...
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Command output
+      render: shell
+  - type: dropdown
+    id: live
+    attributes:
+      label: Did this involve a live model?
+      options:
+        - "No (offline command)"
+        - "Yes (real model gateway)"
+        - "Not sure"
+    validations:
+      required: true

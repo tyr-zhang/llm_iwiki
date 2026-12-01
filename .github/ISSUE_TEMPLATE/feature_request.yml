@@ -1,0 +1,29 @@
+name: Feature request
+description: Propose a change or a new capability
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+    validations:
+      required: true
+  - type: textarea
+    id: ground-rules
+    attributes:
+      label: Effect on the ground rules
+      description: |
+        Does this touch provenance, the raw/schema write boundary, deterministic
+        orchestration, disposable derived state, or secret handling? If so, say how
+        it keeps them intact. See CONTRIBUTING.md.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
