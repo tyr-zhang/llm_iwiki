@@ -7,6 +7,7 @@ you can only operate through a GUI is one you cannot script, cron, or debug.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Annotated
 
@@ -462,6 +463,36 @@ def _interactive_gate():
     return CallbackGate(ask)
 
 
+_WIKILINK_IN_TEXT = re.compile(r"\[\[\s*([^\[\]|]+?)\s*(?:\|\s*([^\[\]]*?)\s*)?\]\]")
+
+
+def _render_wikilinks(text: str) -> str:
+    """Turn ``[[slug|display]]`` into Rich-safe styled text.
+
+    Necessary because Rich reads square brackets as markup: printed raw, every
+    ``[[concept/x|自注意力]]`` in an answer collapsed to a bare ``[]`` and the
+    reader could not see which page was being cited. Any remaining brackets
+    are escaped so a stray ``[`` in page prose cannot swallow the next words
+    either.
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        slug = match.group(1).strip()
+        display = (match.group(2) or slug).strip()
+        if display == slug:
+            return f"[cyan]{slug}[/cyan]"
+        return f"[cyan]{display}[/cyan][dim]({slug})[/dim]"
+
+    parts: list[str] = []
+    cursor = 0
+    for match in _WIKILINK_IN_TEXT.finditer(text):
+        parts.append(text[cursor : match.start()].replace("[", r"\["))
+        parts.append(replace(match))
+        cursor = match.end()
+    parts.append(text[cursor:].replace("[", r"\["))
+    return "".join(parts)
+
+
 def _render_plan(plan, reasons: list[str]) -> None:
     """The plan preview — the CLI's equivalent of the web diff review."""
     pages = plan.all_pages()
@@ -540,7 +571,7 @@ async def _run_query(
     assert answer is not None
 
     console.print()
-    console.print(answer.text)
+    console.print(_render_wikilinks(answer.text))
     console.print()
 
     if answer.citations:
