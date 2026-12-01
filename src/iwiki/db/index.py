@@ -668,6 +668,40 @@ class DerivedDB:
         with closing(self.conn.execute(sql)) as cursor:
             return cursor.fetchall()
 
+    def pages_for_source(self, raw_path: str) -> list[sqlite3.Row]:
+        """Every page that cites a given raw source, with how many citations.
+
+        Derived from ``page_sources`` rather than stored separately, so it
+        survives a rebuild and cannot drift from the Markdown it describes.
+        """
+        sql = """
+            SELECT s.slug, p.title, p.type, COUNT(*) AS anchors
+            FROM page_sources s JOIN pages p ON p.slug = s.slug
+            WHERE s.raw_path = ?
+            GROUP BY s.slug ORDER BY p.type, s.slug
+        """
+        with closing(self.conn.execute(sql, (raw_path,))) as cursor:
+            return cursor.fetchall()
+
+    def sole_sources(self, raw_path: str) -> list[sqlite3.Row]:
+        """Pages whose *only* provenance is this source.
+
+        These are the pages that would be left unsupported if the source were
+        withdrawn. Pages cited by several sources are not returned: removing
+        one of their sources weakens them but does not orphan them.
+        """
+        sql = """
+            SELECT p.slug, p.title, p.type FROM pages p
+            WHERE EXISTS (SELECT 1 FROM page_sources s WHERE s.slug = p.slug AND s.raw_path = ?)
+              AND NOT EXISTS (
+                SELECT 1 FROM page_sources s2
+                WHERE s2.slug = p.slug AND s2.raw_path <> ?
+              )
+            ORDER BY p.type, p.slug
+        """
+        with closing(self.conn.execute(sql, (raw_path, raw_path))) as cursor:
+            return cursor.fetchall()
+
     def broken_anchors(self) -> list[sqlite3.Row]:
         sql = """
             SELECT slug, raw_path, anchor FROM page_sources

@@ -227,6 +227,19 @@ class IngestPipeline:
         skip_screen: bool = False,
         dry_run: bool = False,
     ) -> IngestOutcome:
+        # Read withdrawal *before* normalizing. Normalization appends a fresh
+        # manifest record, and on some paths that record silently replaces the
+        # withdrawn one, so checking afterwards makes the gate path-dependent.
+        if not force and not is_url:
+            prior = self.repo.read_manifest().get(_relative_raw(source, self.config), {})
+            if prior.get("status") == "withdrawn":
+                outcome.status = "skipped"
+                outcome.notes.append(
+                    "source was withdrawn; re-ingest requires --force to bring it back"
+                )
+                emit("skipped", {"reason": "withdrawn"})
+                return outcome
+
         # ── ① Normalize ────────────────────────────────────────────────
         emit("normalize:start", {"source": str(source)})
         if is_url:
@@ -1186,6 +1199,17 @@ def _structure_fallback_task(notes: str) -> str:
         "- 只输出 JSON 对象,不要代码块围栏,不要解释文字。\n\n"
         f"**调研记录:**\n\n{notes}\n"
     )
+
+
+def _relative_raw(source: Path | str, config: IwikiConfig) -> str:
+    """Manifest key for a source reference, whether given relative or absolute."""
+    text = str(source)
+    if text.startswith("raw/"):
+        return text
+    try:
+        return relative_to_root(config.root, Path(text).resolve())
+    except (ValueError, PathViolation):
+        return text
 
 
 def _with_line_numbers(text: str) -> str:

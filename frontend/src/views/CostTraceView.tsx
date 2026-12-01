@@ -38,7 +38,14 @@ export function CostView() {
         <div className={`meter ${dayFraction > 0.8 ? 'bad' : ''}`} style={{ marginTop: 8 }}>
           <span style={{ width: `${dayFraction * 100}%` }} />
         </div>
-        {data.today.cost_usd === 0 && data.today.tokens > 0 ? (
+        {!data.pricing_configured ? (
+          <p className="pill err" style={{ marginTop: 10 }}>
+            ⚠ 预算金额未生效:未配置模型单价,美元上限形同虚设。
+            已统计的 token 仍可用于判断规模。请在 iwiki.toml 的
+            [models.price_in_per_mtok] 中填入单价。
+          </p>
+        ) : null}
+        {data.today.cost_usd === 0 && data.today.tokens > 0 && data.pricing_configured ? (
           <p className="small muted" style={{ marginTop: 8 }}>
             已统计 token 但金额为 $0.00 —— 在 <span className="mono">iwiki.toml</span> 的{' '}
             <span className="mono">[models.price_in_per_mtok]</span> 填入你的单价即可看到真实花费。

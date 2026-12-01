@@ -509,6 +509,90 @@ def create_app(
     # Graph, inbox, health, cost, traces
     # ------------------------------------------------------------------ #
 
+    @app.get("/api/sources")
+    async def list_sources() -> dict[str, Any]:
+        """The source library: every raw source, its ingest state, and what it supports."""
+        manifest = repo.read_manifest()
+        items = []
+        for raw_path in repo.raw_sources():
+            record = manifest.get(raw_path, {})
+            supported = [dict(row) for row in db.pages_for_source(raw_path)]
+            items.append(
+                {
+                    "path": raw_path,
+                    "title": record.get("title") or Path(raw_path).stem,
+                    "status": record.get("status", "untracked"),
+                    "sha256": record.get("sha256", ""),
+                    "ingested_at": record.get("ingested_at"),
+                    "pages": len(supported),
+                    "supported_pages": supported,
+                    "quarantine_reason": record.get("quarantine_reason"),
+                }
+            )
+        return {"sources": items}
+
+    @app.post("/api/sources/withdraw/preview")
+    async def withdraw_preview(body: dict[str, str] = Body(...)) -> dict[str, Any]:
+        """What withdrawing a source would change. Writes nothing."""
+        raw_path = body.get("path", "")
+        if not repo.raw_exists(raw_path):
+            raise HTTPException(404, f"no such source: {raw_path}")
+        sole = [dict(row) for row in db.sole_sources(raw_path)]
+        shared = [
+            dict(row)
+            for row in db.pages_for_source(raw_path)
+            if row["slug"] not in {page["slug"] for page in sole}
+        ]
+        return {
+            "path": raw_path,
+            "sole_pages": sole,
+            "shared_pages": shared,
+            "default_action": "draft",
+            "options": ["draft", "delete", "keep"],
+        }
+
+    @app.post("/api/sources/withdraw")
+    async def withdraw_source(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
+        """Withdraw a source. One commit, reversible with git revert.
+
+        Pages supported *only* by this source are handled per ``action``:
+        ``draft`` (default) marks them so readers can see they are unsupported;
+        ``delete`` removes them; ``keep`` changes nothing about them. Pages with
+        other support are never touched. The raw file itself is removed from
+        the manifest's active set by a status record, not by deleting history.
+        """
+        raw_path = str(body.get("path", ""))
+        action = str(body.get("action", "draft"))
+        if action not in {"draft", "delete", "keep"}:
+            raise HTTPException(400, f"unknown action: {action}")
+        if not repo.raw_exists(raw_path):
+            raise HTTPException(404, f"no such source: {raw_path}")
+
+        affected: list[str] = []
+        with lock.held():
+            for row in db.sole_sources(raw_path):
+                slug = row["slug"]
+                if action == "keep":
+                    continue
+                if action == "delete":
+                    repo.delete_page(slug)
+                    db.remove_page(slug)
+                else:
+                    updated = repo.set_frontmatter(slug, {"status": "draft"})
+                    db.index_page(repo, updated)
+                affected.append(slug)
+
+            repo.append_manifest(
+                {"path": raw_path, "status": "withdrawn", "run_id": "web-withdraw"}
+            )
+            repo.append_log(
+                f"## [{datetime.now(UTC):%Y-%m-%d}] withdraw | {raw_path}\n"
+                f"- action: {action}\n"
+                f"- affected: {', '.join(affected) or '(无)'}"
+            )
+            sha = repo.commit(f"withdraw: {raw_path} ({action})")
+        return {"withdrawn": raw_path, "action": action, "affected": affected, "commit": sha}
+
     @app.get("/api/graph")
     async def graph(limit: int = 3000) -> dict[str, Any]:
         data = db.graph(limit=limit)
@@ -583,6 +667,16 @@ def create_app(
         today_cost, today_tokens = db.spend_today()
         return {
             "today": {"cost_usd": today_cost, "tokens": today_tokens},
+            # A budget in dollars is decorative while prices are unset: every
+            # run reports $0.00 and the gate never trips. Say so explicitly.
+            "pricing_configured": bool(config.models.price_in_per_mtok),
+            "unpriced_models": [
+                model
+                for model in {config.models.analyst, config.models.editor,
+                              config.models.injection, config.models.linter,
+                              config.models.librarian}
+                if model not in config.models.price_in_per_mtok
+            ],
             "limits": {
                 "per_run_usd": config.budget.max_usd_per_run,
                 "per_day_usd": config.budget.max_usd_per_day,

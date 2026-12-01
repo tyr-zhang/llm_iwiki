@@ -285,6 +285,8 @@ export const api = {
     }>('/api/health'),
   cost: () =>
     request<{
+      pricing_configured: boolean
+      unpriced_models: string[]
       today: { cost_usd: number; tokens: number }
       limits: { per_run_usd: number; per_day_usd: number }
       breakdown: { by_op: any[]; by_day: any[] }
