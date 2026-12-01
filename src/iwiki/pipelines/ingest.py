@@ -147,6 +147,7 @@ class IngestPipeline:
         is_url: bool = False,
         auto_merge: bool = True,
         skip_screen: bool = False,
+        dry_run: bool = False,
         on_event=None,
     ) -> IngestOutcome:
         """Ingest one source end to end.
@@ -159,6 +160,10 @@ class IngestPipeline:
             skip_screen: Bypass the injection screen. Only for releasing a
                 source a human has read and judged a false positive — which is
                 why it is an explicit argument rather than a config default.
+            dry_run: Stop after the plan and write nothing. Enforced here
+                rather than via a rejecting approval gate: the gate is only
+                consulted when a plan is risky, so a routine plan would have
+                sailed straight past it and written.
             on_event: Optional callback for progress streaming.
         """
         identifier = run_id or f"ingest-{datetime.now(UTC):%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
@@ -193,6 +198,7 @@ class IngestPipeline:
             outcome = await self._run_stages(
                 source, context, outcome, emit, force=force, category=category,
                 is_url=is_url, auto_merge=auto_merge, skip_screen=skip_screen,
+                dry_run=dry_run,
             )
         except Exception as exc:
             outcome.status = "failed"
@@ -219,6 +225,7 @@ class IngestPipeline:
         is_url: bool,
         auto_merge: bool,
         skip_screen: bool = False,
+        dry_run: bool = False,
     ) -> IngestOutcome:
         # ── ① Normalize ────────────────────────────────────────────────
         emit("normalize:start", {"source": str(source)})
@@ -312,6 +319,14 @@ class IngestPipeline:
         # ── ③ Approve ─────────────────────────────────────────────────
         reasons = plan.requires_approval(bulk_threshold=self.config.approval.bulk_page_threshold)
         outcome.approval_reasons = reasons
+
+        if dry_run:
+            # Checked before the gate, not expressed through it. A gate that
+            # rejects is only reached when the plan is risky enough to open it.
+            emit("dry_run", {"pages": plan.est_pages_touched, "reasons": reasons})
+            outcome.status = "dry_run"
+            outcome.notes.append("dry run: plan only, nothing written")
+            return outcome
         if self.config.approval.auto_approve and not reasons:
             decision = ApprovalDecision.accept_all(note="auto-approved: low risk")
         elif self.config.approval.auto_approve:

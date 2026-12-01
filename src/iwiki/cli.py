@@ -13,6 +13,7 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 
 from iwiki.config import CONFIG_FILENAME, IwikiConfig
@@ -336,6 +337,7 @@ async def _ingest_all(
                     is_url=is_url,
                     auto_merge=auto_merge,
                     skip_screen=skip_screen,
+                    dry_run=dry_run,
                     on_event=_print_event,
                 )
         except Exception as exc:
@@ -343,6 +345,8 @@ async def _ingest_all(
             continue
 
         total_cost += outcome.cost_usd
+        if dry_run and outcome.plan is not None:
+            _render_plan(outcome.plan, outcome.approval_reasons)
         _print_outcome(outcome, dry_run=dry_run)
 
     if len(targets) > 1:
@@ -398,9 +402,11 @@ def _print_outcome(outcome, *, dry_run: bool) -> None:
     if outcome.status == "needs_human":
         console.print("[yellow]⚠ 分析阶段未产出可用计划,已记入 wiki/_inbox/。知识库未被修改。[/]")
         return
+    if outcome.status == "dry_run":
+        console.print("[yellow]↷ 计划预览完成,未写入任何内容。[/]")
+        return
     if outcome.status == "rejected":
-        verb = "计划预览完成(未写入)" if dry_run else "计划被拒绝"
-        console.print(f"[yellow]↷ {verb}。[/]")
+        console.print("[yellow]↷ 计划被拒绝,未写入任何内容。[/]")
         return
 
     console.print(
@@ -422,14 +428,10 @@ def _print_outcome(outcome, *, dry_run: bool) -> None:
 
 
 def _dry_run_gate():
+    """A gate that refuses, as a second line of defence behind ``dry_run``."""
     from iwiki.context import DenyGate
 
-    class PreviewGate(DenyGate):
-        async def request(self, plan, reasons):
-            _render_plan(plan, reasons)
-            return await super().request(plan, reasons)
-
-    return PreviewGate()
+    return DenyGate()
 
 
 def _interactive_gate():
@@ -503,26 +505,27 @@ def _render_plan(plan, reasons: list[str]) -> None:
         f"更新 {sum(1 for p in pages if p.action == 'update')})"
     )
     if plan.source_summary:
-        console.print(f"[dim]源摘要:{plan.source_summary[:200]}[/]")
+        console.print(f"[dim]源摘要:{escape(plan.source_summary[:200])}[/]")
     for page in pages:
         if page.is_high_risk:
             detail = "整页重写" if page.action == "update" else page.action
             console.print(
-                f"  [red]⚠[/] {detail} [bold]{page.slug}[/] [dim]{page.rationale[:70]}[/]"
+                f"  [red]⚠[/] {detail} [bold]{page.slug}[/] "
+                f"[dim]{escape(page.rationale[:70])}[/]"
             )
         else:
             sections = f" §{', §'.join(page.target_sections)}" if page.target_sections else ""
             console.print(
                 f"  [green]☑[/] {page.action} {page.slug}{sections} "
-                f"[dim]{page.rationale[:70]}[/]"
+                f"[dim]{escape(page.rationale[:70])}[/]"
             )
     for contradiction in plan.contradictions:
         console.print(
             f"  [red]🔴 矛盾[/] {contradiction.page_a} ↔ {contradiction.page_b}: "
-            f"{contradiction.claim_a[:40]} / {contradiction.claim_b[:40]}"
+            f"{escape(contradiction.claim_a[:40])} / {escape(contradiction.claim_b[:40])}"
         )
     for item in plan.needs_human:
-        console.print(f"  [yellow]? 需人工[/] {item[:120]}")
+        console.print(f"  [yellow]? 需人工[/] {escape(item[:120])}")
     if reasons:
         console.print(f"[yellow]需要审批的原因:[/] {'; '.join(reasons)}")
     console.print()
@@ -590,7 +593,7 @@ async def _run_query(
     if answer.gaps:
         console.print("\n[bold]知识缺口[/](可转为下一轮 ingest 的素材需求):")
         for gap in answer.gaps:
-            console.print(f"  • {gap}")
+            console.print(f"  • {escape(gap)}")
 
     console.print(
         f"\n[dim]置信度 {answer.confidence} · 读了 {len(outcome.pages_read)} 页 · "
@@ -682,8 +685,13 @@ async def _run_lint(
             for finding in group:
                 marker = "[green]可自动修复[/] " if finding.auto_fixable else ""
                 target = finding.slug or "—"
-                console.print(f"  {marker}[cyan]{target}[/] [{finding.check}]")
-                console.print(f"    [dim]{finding.message}[/]")
+                # The check name is bracketed, and Rich reads brackets as
+                # markup — unescaped, `[orphan_marker]` simply vanished, and
+                # that is the one field naming what the problem actually is.
+                console.print(
+                    f"  {marker}[cyan]{target}[/] [dim]{escape(f'[{finding.check}]')}[/]"
+                )
+                console.print(f"    [dim]{escape(finding.message)}[/]")
 
     health = outcome.health
     console.print(
