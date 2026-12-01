@@ -54,4 +54,4 @@ def test_existing_block_carries_the_full_body_and_section_names(config, seeded, 
     block = pipeline._existing_pages_block(_normalized("raw/docs/new.md", "新"))
     assert '<existing_page slug="concept/knowledge-compilation">' in block
     assert "解决什么问题" in block
-    assert "target_sections" in block
+    assert "update" in block and "unchanged" in block, "both verdicts must be spelled out"

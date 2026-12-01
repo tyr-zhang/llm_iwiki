@@ -52,10 +52,37 @@ _SECTION_KINDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("links", ("链接", "links")),
     ("contradictions", ("矛盾", "contradiction")),
     ("needs_human", ("需要人工", "人工介入", "needs human", "needs_human")),
+    ("judgements", ("既有页面判定", "既有页面", "existing page", "judgement", "judgment")),
 )
 
 _VALID_KINDS = frozenset({"mentions", "defines", "contradicts", "supersedes", "part_of"})
 _EMPTY_MARKERS = frozenset({"无", "none", "(无)", "（无）", "n/a", "-", "—"})
+
+
+_JUDGEMENT = re.compile(
+    r"^\s*[-*]?\s*(?P<slug>[a-z]+/[\w.-]+)\s*[:：]\s*"
+    r"(?P<verdict>update|unchanged)\b\s*[:：—\-]?\s*(?P<rest>.*)$",
+    re.IGNORECASE,
+)
+
+
+def parse_judgements(text: str) -> dict[str, tuple[str, list[str], str]]:
+    """Read the per-page update judgements: slug -> (verdict, sections, reason).
+
+    One line per existing page, in the form ``slug: update | unchanged``.
+    Update lines carry their sections after the verdict, separated by commas.
+    """
+    found: dict[str, tuple[str, list[str], str]] = {}
+    for line in text.splitlines():
+        match = _JUDGEMENT.match(line)
+        if match is None:
+            continue
+        verdict = match.group("verdict").lower()
+        rest = match.group("rest").strip()
+        sections = _split_list(rest) if verdict == "update" else []
+        reason = "" if verdict == "update" else rest
+        found[match.group("slug")] = (verdict, sections, reason)
+    return found
 
 
 def parse_research_record(text: str) -> IngestPlan:
@@ -81,6 +108,7 @@ def parse_research_record(text: str) -> IngestPlan:
     plan.links.extend(_parse_links(sections.get("links", "")))
     plan.contradictions.extend(_parse_contradictions(sections.get("contradictions", "")))
     plan.needs_human.extend(_parse_bullets(sections.get("needs_human", "")))
+    _apply_judgements(plan, sections.get("judgements", ""))
 
     known = {page.slug for page in plan.all_pages()}
     source_page = next((page for page in plan.all_pages() if page.type == "source"), None)
@@ -97,6 +125,30 @@ def parse_research_record(text: str) -> IngestPlan:
         and (link.src in known or link.dst in known)
     ]
     return plan
+
+
+def _apply_judgements(plan: IngestPlan, body: str) -> None:
+    """Turn ``update`` judgements into planned update proposals.
+
+    An ``update`` with sections becomes a targeted proposal the editor can
+    patch. A bare ``update`` with no sections is kept as a proposal but stays
+    high-risk, so the approval gate sees it.
+    """
+    if not body.strip():
+        return
+    known = {page.slug for page in plan.all_pages()}
+    for slug, (verdict, sections, _reason) in parse_judgements(body).items():
+        if verdict != "update" or slug in known or not is_valid_slug(slug):
+            continue
+        plan.concepts.append(
+            ProposedPage(
+                slug=slug,
+                type=slug.split("/", 1)[0],  # type: ignore[arg-type]
+                action="update",
+                rationale="既有页面判定为需要更新。",
+                target_sections=sections,
+            )
+        )
 
 
 # --------------------------------------------------------------------------- #

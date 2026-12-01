@@ -318,6 +318,9 @@ class IngestPipeline:
         outcome.research_notes = notes
 
         plan = self._ensure_source_page(plan, normalized)
+        plan.needs_human.extend(
+            self._judgement_gaps(plan, normalized, judged=set(_judged_in(notes)))
+        )
         outcome.plan = plan
         emit(
             "analyze:done",
@@ -937,6 +940,23 @@ class IngestPipeline:
                 pages.append(page)
         return pages
 
+    def _judgement_gaps(
+        self, plan: IngestPlan, normalized: NormalizeResult, *, judged: set[str]
+    ) -> list[str]:
+        """Related pages the analyst passed over without a judgement.
+
+        An unjudged page is not evidence it should stay as it is; it is evidence
+        the analyst skipped the question. Silently ignoring that would reproduce
+        the original failure, so each gap is raised for a human to see.
+        """
+        related = {page.slug for page in self._related_pages(normalized)}
+        covered = {page.slug for page in plan.all_pages()} | judged
+        missing = sorted(related - covered)
+        return [
+            f"既有页面 `{slug}` 没有更新判定(analyst 未逐页回答)。请人工确认是否需要更新。"
+            for slug in missing
+        ]
+
     def _existing_pages_block(self, normalized: NormalizeResult) -> str:
         """Render related existing pages in full, so update judgements are possible."""
         related = self._related_pages(normalized)
@@ -959,8 +979,12 @@ class IngestPipeline:
                 break
         return (
             "## 库中已有的相关页面(已为你取好全文)\n\n"
-            "下面是与本源最可能相关的既有页面。对每一个,判断本源是否**提供了它缺少的内容**;"
-            "如果是,在调研记录里提 `update` 并写明 `target_sections`。\n\n"
+            "下面是与本源最可能相关的既有页面。**每一个都必须有一行判定**,写在调研记录的"
+            "「既有页面判定」一节,格式只有两种:\n\n"
+            "- `<slug>: update 小节A, 小节B` —— 本源提供了该页缺少的内容,列出要改的小节;\n"
+            "- `<slug>: unchanged 一句理由` —— 本源对该页没有新增实质内容。\n\n"
+            "`unchanged` 是完全合法的结论。不要为了显得有产出而强行 update —— "
+            "顺带提及、没有新信息的,判 unchanged。\n\n"
             + "\n\n".join(blocks)
         )
 
@@ -1163,6 +1187,13 @@ async def ingest_source(
     """Ingest one source with a pipeline constructed for the occasion."""
     pipeline = IngestPipeline(config, run_config=kwargs.pop("run_config", None))
     return await pipeline.run(source, approval=approval, **kwargs)
+
+
+def _judged_in(notes: str) -> list[str]:
+    """Slugs the analyst gave a verdict for, in either verdict form."""
+    from iwiki.pipelines.plan_parser import parse_judgements
+
+    return list(parse_judgements(notes))
 
 
 def _plan_is_substantive(plan: IngestPlan) -> str | None:
