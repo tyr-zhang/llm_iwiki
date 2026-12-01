@@ -84,7 +84,24 @@ def _script():
                     )
                 ),
                 text_turn("已写入 concept/single-writer-queue。"),
-            ]
+            ],
+            # The synthesized source page needs its own scripted editor. Without
+            # one it is correctly reported as not written, and the run is partial.
+            "这一个页面:`source/queue`": [
+                tool_turn(
+                    (
+                        "upsert_page",
+                        {
+                            "slug": "source/queue",
+                            "title": "单写者队列",
+                            "body": "一篇讨论单写者队列的源摘要。\n",
+                            "sources": ["raw/docs/queue.md#L1-L7"],
+                            "reason": "源摘要页",
+                        },
+                    )
+                ),
+                text_turn("已写入 source/queue。"),
+            ],
         },
     )
 
@@ -281,7 +298,13 @@ async def test_approval_gate_blocks_then_resolves(client: AsyncClient, config) -
     done = await _wait_for(
         client, f"/api/ingest/{run_id}", lambda p: p["status"] != "running"
     )
-    assert done["outcome"]["created"] == ["concept/single-writer-queue"]
+    # The source page is written too: the pipeline synthesizes it, and the
+    # editor for it is scripted. A run that wrote only the concept page was the
+    # old behaviour this assertion used to bless.
+    assert set(done["outcome"]["created"]) == {
+        "source/queue",
+        "concept/single-writer-queue",
+    }
 
 
 async def test_rejecting_at_the_gate_writes_nothing(client: AsyncClient, config, seeded) -> None:
