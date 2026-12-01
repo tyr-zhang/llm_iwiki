@@ -507,3 +507,48 @@ def test_fixes_are_committed_as_their_own_change(config, seeded, indexed) -> Non
 
     assert seeded.head_sha() != before
     assert "lint: apply" in seeded.git("log", "-1", "--format=%s")
+
+
+async def test_empty_answer_triggers_a_retry(config, seeded, indexed) -> None:
+    """An Answer with empty text validates perfectly — and is never useful."""
+    provider = FakeModelProvider(
+        {
+            "hy4": [
+                text_turn(RESEARCH),
+                json_turn(_answer(text="")),  # well-formed nothing
+                json_turn(_answer(text="知识编译把综合结果当作正式产物保存。")),
+            ]
+        }
+    )
+    pipeline = QueryPipeline(config, repo=seeded, db=indexed, run_config=fake_run_config(provider))
+    outcome = await pipeline.run("什么是知识编译?")
+
+    assert outcome.ok
+    assert outcome.answer.text.strip()
+    retry_prompt = str(provider.model("hy4").calls[2]["input"])
+    assert "答案正文是空的" in retry_prompt
+
+
+async def test_honest_no_answer_is_accepted(config, seeded, indexed) -> None:
+    """'The wiki cannot answer this' is a result, not a failure."""
+    provider = FakeModelProvider(
+        {
+            "hy4": [
+                text_turn(RESEARCH),
+                json_turn(
+                    _answer(
+                        text="库里没有关于这个主题的材料。",
+                        citations=[],
+                        gaps=["需要补充 2026 年之后的基准数据"],
+                        confidence="low",
+                    )
+                ),
+            ]
+        }
+    )
+    pipeline = QueryPipeline(config, repo=seeded, db=indexed, run_config=fake_run_config(provider))
+    outcome = await pipeline.run("一个库里没有的主题")
+
+    assert outcome.ok
+    assert outcome.answer.gaps
+    assert outcome.answer.citations == []

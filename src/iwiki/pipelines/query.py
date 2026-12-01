@@ -44,7 +44,24 @@ from iwiki.db.index import DerivedDB
 from iwiki.models import Answer, Citation, RunRecord
 from iwiki.repo import WikiRepo
 
-__all__ = ["QueryOutcome", "QueryPipeline", "answer_question"]
+__all__ = ["QueryOutcome", "QueryPipeline", "answer_question", "archive_answer"]
+
+
+def _answer_is_substantive(answer: Answer) -> str | None:
+    """Reject an empty answer, so the retry layer can fire.
+
+    An ``Answer`` with ``text=""`` validates against its schema perfectly, and
+    on a loose endpoint that is a real outcome — the same silent failure that
+    turned a full ingest analysis into a well-formed empty plan. An empty
+    answer is never useful: if the wiki cannot answer, the honest result is
+    text saying so plus a concrete ``gaps`` entry.
+    """
+    if answer.text.strip():
+        return None
+    return (
+        "答案正文是空的。即使知识库回答不了,也要在 text 里说清为什么,"
+        "并在 gaps 里写出缺什么素材。"
+    )
 
 
 @dataclass
@@ -132,6 +149,7 @@ class QueryPipeline:
                 max_turns=self.config.retrieval.max_pages_per_query + 6,
                 run_config=self.run_config,
                 stage="librarian",
+                accept=_answer_is_substantive,
             )
         except GuardrailRejection as exc:
             outcome.status = "rejected"
