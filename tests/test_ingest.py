@@ -906,3 +906,37 @@ async def test_planned_edges_to_unwritten_pages_are_dropped(
 
     db.rebuild(seeded)
     assert db.dead_links() == [], "reconcile must not leave a dead edge behind"
+
+
+async def test_source_page_failure_is_never_reported_as_merged(
+    config, seeded, db, source
+) -> None:
+    """A run whose source page did not land must not be called a success.
+
+    Observed in a live run: the source page's editor made no write call, the
+    other pages were written, and the ingest was reported as merged. Every
+    citing page then pointed at a source that did not exist.
+    """
+    plan = _plan(
+        entities=[_proposal("source/incremental", type="source")],
+        concepts=[_proposal("concept/incremental-indexing")],
+        links=[_link("source/incremental", "concept/incremental-indexing")],
+    )
+    provider = FakeModelProvider(
+        {"hy4": [text_turn(RESEARCH_NOTES), json_turn(plan)]},
+        routes={
+            # The source page's editor never calls a write tool.
+            "这一个页面:`source/incremental`": [text_turn("我写好了。")],
+            "这一个页面:`concept/incremental-indexing`": [
+                tool_turn(_upsert("concept/incremental-indexing", "增量索引", CONCEPT_BODY)),
+                _editor_done("concept/incremental-indexing"),
+            ],
+        },
+    )
+    pipeline = IngestPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+    outcome = await pipeline.run(source, approval=AutoApproveGate(), auto_merge=True)
+
+    assert outcome.branch, "the repo has history, so the ingest must run on a branch"
+    assert outcome.status == "partial", f"expected partial, got {outcome.status}"
+    assert any(result.slug == "source/incremental" and not result.ok for result in outcome.pages)
+    assert seeded.current_branch() == outcome.branch, "the branch is kept for review"

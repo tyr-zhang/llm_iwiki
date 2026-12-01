@@ -704,15 +704,33 @@ class IngestPipeline:
             outcome.notes.append("nothing was written")
             return
 
-        if auto_merge and outcome.branch and self.repo.current_branch() == outcome.branch:
+        # A partial ingest is never merged on its own. The source page is the
+        # link target for everything else in the batch: if it did not land,
+        # every page citing it is left with a dead link, and calling the run a
+        # success would hide that from the person reading the result.
+        failed = [result for result in outcome.pages if not result.ok]
+        source_failed = any(
+            result.slug.startswith("source/") for result in failed
+        )
+        if failed:
+            outcome.notes.append(
+                f"{len(failed)} page(s) not written"
+                + ("; the source page is among them" if source_failed else "")
+            )
+        on_branch = outcome.branch and self.repo.current_branch() == outcome.branch
+        if auto_merge and outcome.branch and not failed and on_branch:
             self.repo.merge(outcome.branch, into="main", message=f"merge {outcome.branch}")
             self.repo.delete_branch(outcome.branch)
             outcome.status = "merged"
+        elif failed and outcome.branch:
+            outcome.status = "partial"
         elif outcome.branch:
             # Left on the branch for diff review — the "knowledge PR" flow.
             outcome.status = "awaiting_review"
         else:
-            outcome.status = "merged"
+            # No branch: the writes went straight to main. A partial result is
+            # still reported as partial, so the failure is not hidden here either.
+            outcome.status = "partial" if failed else "merged"
 
     def _apply_typed_links(self, plan: IngestPlan, context: WikiContext) -> None:
         """Write the plan's semantic edges into page frontmatter.
