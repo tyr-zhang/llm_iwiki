@@ -1,0 +1,32 @@
+# Derived / regenerable
+.iwiki/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Secrets — never commit. The gateway key lives in the environment only.
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+src/iwiki/web/static/
+
+# OS / editor
+.DS_Store
+*.swp

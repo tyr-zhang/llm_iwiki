@@ -1,0 +1,75 @@
+[project]
+name = "iwiki"
+version = "0.1.0"
+description = "LLM-native knowledge base agent: compile curated sources into a linked Markdown wiki"
+readme = "README.md"
+requires-python = ">=3.13"
+license = { file = "LICENSE" }
+
+dependencies = [
+    "openai-agents>=0.26.0",
+    "pydantic>=2.12",
+    "pydantic-settings>=2.7",
+    "typer>=0.15",
+    "rich>=13.9",
+    "python-frontmatter>=1.1",
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+# Deterministic source normalization (§4.2 ①). Kept optional so the core
+# installs without native wheels; `iwiki ingest` tells you what is missing.
+normalize = [
+    "pymupdf4llm>=0.0.17",
+    "trafilatura>=2.0",
+    "httpx>=0.28",
+]
+# Semantic navigation fallback (§4.3). Only useful with a real embeddings
+# endpoint; see docs/deviations.md.
+vec = [
+    "sqlite-vec>=0.1.6",
+]
+web = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.34",
+    "sse-starlette>=2.2",
+    "python-multipart>=0.0.20",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.25",
+    "pytest-cov>=6.0",
+    "httpx>=0.28",
+    "ruff>=0.9",
+]
+
+[project.scripts]
+iwiki = "iwiki.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/iwiki"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["ignore::DeprecationWarning"]
+markers = [
+    "live: hits the real model gateway; deselected by default (-m 'not live')",
+]
+addopts = "-m 'not live'"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["B008", "RUF001", "RUF002", "RUF003"]
