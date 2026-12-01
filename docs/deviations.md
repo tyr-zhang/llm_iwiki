@@ -1,0 +1,175 @@
+# 与设计文档的刻意偏离
+
+本实现忠实遵循 `iwiki-product-design.md` 的架构判断:三层所有权、raw 不可变、
+schema 作为约束手册、ingest/query/lint 三操作、确定性编排、人类在回路。
+
+以下每一处偏离都有具体理由,且都**实测过**,不是猜测。
+
+---
+
+## 一、保留向量检索,降级为导航兜底(设计文档 §12 已预告)
+
+设计文档自己给出了这一处分歧,本实现照此落地:
+
+- `page_vec` 表与 sqlite-vec 集成照常交付。
+- `search_wiki(mode="semantic")` 只用于**定位该读哪一页**,答案永远来自完整页面全文。
+- **默认关闭。** `embedding.backend = "none"` 时 semantic 模式自动回落 FTS5,
+  系统功能完整。
+
+**实测约束:** 本项目首次部署的网关 `/embeddings` 返回 404,没有 embeddings 端点。
+这反过来验证了设计把向量降级为兜底的判断 —— 没有向量,这个库照样能用。
+
+---
+
+## 二、分层索引(设计文档 §12 已预告)
+
+`index.md` 在 `retrieval.hierarchical_index_threshold`(默认 300)页后切分为
+类目级索引。根索引退化为类目目录,模型先读它选类目。低于阈值时保持单文件。
+
+`rebuild_index()` 是**合并而非重写**:人类手工调整过的分类和改写过的摘要会被原样保留,
+只补充缺失条目、移除已删页面的条目。知识库是人的,不是智能体的。
+
+---
+
+## 三、typed link 存 frontmatter,不只存 derived.db
+
+**设计文档内部的一处张力:** §3.3 要求语义链接类型(`contradicts`/`supersedes`/…)
+"存在 derived.db,不污染 Markdown";§5.2 要求 derived.db **随时可删、从 Markdown 全量重建**。
+两者不可同时成立 —— 只存在 db 里的链接类型,重建后就没了。
+
+**解法:** 类型写进页面 **frontmatter** 的 `links_out`,正文里的 `[[双链]]` 贡献
+`mentions` 边。这同时满足两条:正文保持干净,数据库仍可完全重建。
+
+矛盾同理:持久化为 `wiki/_inbox/contradiction-*.md`,再从这些文件重新索引。
+丢掉 derived.db 不会丢掉一个未裁决的争议。
+
+唯一真正不可派生的表是 `runs`(成本遥测),所以 `rebuild()` **保留**它而不是清空 ——
+丢掉它只丢账目历史,不丢知识。
+
+---
+
+## 四、FTS5 用 trigram 分词器
+
+默认的 `unicode61` 分词器会把一整句中文当成一个 token,中文知识库里关键词检索等于失效。
+`tokenize='trigram'` 实测可命中句中词(「知识编译」能检索到)。
+
+页面的 `aliases` 也一并进入全文索引 —— 搜「RAG」应该能找到标题为「检索增强生成」的页面,
+否则别名对人可见、对检索不可见。
+
+---
+
+## 五、模型分级落到配置,`max_output_tokens` 默认 32000
+
+设计文档的 `gpt-5.1` 在本项目的网关上不存在(只有 `hy3`/`hy4`)。
+模型名全部进 `iwiki.toml`,代码里没有任何一处硬编码模型。
+
+**实测:** 该模型在一次中等规模分析任务上消耗 5k–9k reasoning tokens,
+且 `reasoning_effort` 的 high/medium/low 对消耗没有一致影响(疑似未被网关遵守)。
+16000 的输出上限会在模型吐出第一个字符之前就以 `finish_reason='length'` 失败。
+因此默认提到 32000 —— 一次截断的计划要赔上整轮重试,留余量比省预算便宜。
+
+---
+
+## 六、`chat_completions` 为自定义网关的默认 API 面
+
+**实测:** SDK 走 `/responses` 时报 `httpx2.ConnectError: [SSL] record layer failure`,
+同一网关的 `/chat/completions` 完全正常(curl 直连 `/responses` 反而可以,
+推测与 SDK 的 HTTP/2 行为有关)。
+
+`models.api = "auto"` 的含义:设了 `OPENAI_BASE_URL` 就用 Chat Completions
+(每个兼容网关都实现的那一面),否则用 Responses API。可显式覆盖。
+
+---
+
+## 七、新增 `run_structured()` 校验重试层
+
+**实测:** 该网关接受 `response_format: json_schema` 且 `strict: true`,然后**不执行它**。
+请求一个两字段对象,返回的是 `{"city": "Paris"` 后面跟着空白直到 token 上限 ——
+第二个字段缺失,JSON 从未闭合。
+
+因此每个结构化阶段都走 `run_structured()`:
+
+1. 仍然声明 `output_type`(对合规端点如真 OpenAI,这一层零开销、零影响);
+2. 用 pydantic 校验,失败时把**校验错误本身**回灌模型重试 ——
+   比重复原指令有效得多;
+3. 能从纯文本回复里抽取 JSON,并修补被截断的括号;
+4. 全部失败则**抛错**,绝不写入半解析的计划。
+
+第 4 点是重点:一份只读懂了一半的 ingest 计划永远不能进入 wiki,
+该源会被标记 `needs_human` 进收件箱。
+
+---
+
+## 八、研究与结构化拆成两步(本实现最大的架构调整)
+
+**实测:** 在这个模型上,`response_format: json_schema` 与 tool calling **互斥**。
+要求它"用工具读这个文件然后总结",带 schema 时返回
+`{"summary": "I'll start by reading the requested file..."}` —— 工具一次都没调。
+
+所以每个既需要工具又需要结构化输出的阶段都拆成两个 agent:
+
+| | 工具 | 输出 |
+|---|---|---|
+| **Researcher**(analyst / librarian / linter) | 有 | 自由文本调研记录 |
+| **Structurer** | **无** | 类型化对象 |
+
+`build_structurer()` 的 `tools=[]` 不是优化而是**安全属性**:
+结构化步骤只能重排已被核实的发现,**物理上无法**去取 researcher 没验证过的东西。
+
+这同时也正是设计文档 §4.2 自己主张的那个拆分
+("把『读文档』和『写 wiki』拆成两步,质量明显更高")—— 只是在这里从优化变成了必需。
+
+**Editor 的处理不同:** 它的写入通过工具发生,`EditorOutput` 只是报告。
+所以 editor 不带 `output_type`,流水线**把页面从磁盘读回来**再校验。
+这严格更好:校验的是真正写下去的内容,而不是模型对自己写了什么的说法。
+校验不过的页面会被**回滚**(新建的删除,修改的从 HEAD 恢复),
+不会留在磁盘上等着下一次查询引用它。
+
+---
+
+## 九、从实跑中学到的三件事(都已修进代码)
+
+这三个问题只有真跑才会暴露,全部修复方式都是"把确定性的部分交回代码"。
+
+### 1. L3 prompt 必须跟上架构
+
+两步拆分之后 `analyst.md` 仍然要求输出 `IngestPlan` JSON。
+模型于是花了 10 次工具调用在 `schema/` 目录里找一个不存在的 schema 文件,
+然后把 32000 token 全部烧在 reasoning 上,一个字符都没产出。
+
+修复:prompt 改为要求 Markdown 格式的调研记录;
+并从 analyst/editor 的工具表里**移除 `read_schema`** ——
+它们要遵守的规则已经拼进 instructions 了,一个只会招致无效搜索的工具比没有更糟。
+
+### 2. 确定性的材料准备不该交给模型
+
+六个 editor 里有五个把全部 turn 预算耗在反复 `read_raw`(每个 10–15 次)上,
+一个页面都没写。
+
+修复:流水线**已经知道**计划引用了哪些 raw 区间、这个页面类型需要哪个模板,
+于是直接把两者拼进 editor 的任务里。这正是设计文档 §4.1 的原则。
+
+### 3. 固定规则要由代码保证
+
+`taxonomy.md` 写明"source 页必建",但 analyst 还是漏了它 ——
+而它提出的另外七个页面**全都**链接到那个不存在的 source 页。
+结果七个 editor 全部写出死链、全部被正确拒绝:一整轮 ingest 因为一个缺失页面报废。
+
+修复:`_ensure_source_page()` 用确定性方式推导 source 页 slug、
+在缺失时补上提议、把名字不一致的归一化、并给它补上入链。
+一条固定要求应该写在代码里,而不是写在模型可能遵守也可能不遵守的 prompt 里。
+
+---
+
+## 不在本次范围
+
+设计文档的 P2–P4:
+
+- **P2** 定时 lint、回写归档的完整裁决吞吐流程
+  (Lint 看板与图谱的只读视图 + 白名单修复已交付;`archive_answer()` 已交付)
+- **P3** IM / 飞书 / Slack / 代码仓库连接器及其降噪去重
+  (设计文档自己说这一期难度被低估,应最后做且需独立设计讨论)
+- **P4** 多知识空间、评测集与回归
+
+`web_search` 工具已按 §4.5 的权限模型挂好(仅 Lint L3、仅人工批准后、域名白名单),
+但没有配置搜索后端,调用时返回明确的"未配置"说明而不是假装成功。

@@ -113,13 +113,18 @@ def parse_index(text: str) -> tuple[dict[str, IndexEntry], list[str]]:
 
 
 def _split_rest(rest: str) -> tuple[str, str]:
-    """Separate the summary prose from trailing `code` metadata tokens."""
+    """Separate the summary prose from trailing `code` metadata tokens.
+
+    Punctuation is left intact. Stripping a trailing period here would make
+    parse-then-render lossy, and since a rebuild is a *merge* that reads its
+    own previous output, the summary would quietly erode on every ingest.
+    """
     body = rest.lstrip("—-– ").strip()
     tokens = re.findall(r"`[^`]+`", body)
     metadata = " ".join(tokens)
     for token in tokens:
         body = body.replace(token, "")
-    return body.strip().rstrip(".。 "), metadata
+    return body.strip(), metadata
 
 
 def summarize_page(page, *, max_chars: int = 110) -> str:
