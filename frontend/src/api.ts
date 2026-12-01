@@ -84,6 +84,8 @@ export interface PageResult {
 
 export interface IngestOutcome {
   status: string
+  /** `parser` or `structurer` — whether a model was needed to shape the plan. */
+  plan_source: string
   created: string[]
   updated: string[]
   branch: string | null

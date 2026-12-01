@@ -332,6 +332,14 @@ export function IngestView({ onNavigate }: { onNavigate: (slug: string) => void 
               ${status.outcome.cost_usd.toFixed(4)} · {status.outcome.duration_s.toFixed(0)}s ·{' '}
               {status.outcome.tokens_in.toLocaleString()} in /{' '}
               {status.outcome.tokens_out.toLocaleString()} out
+              {status.outcome.plan_source ? (
+                <>
+                  {' · '}
+                  <span className="pill" title="计划由代码解析得出,还是由模型结构化得出">
+                    {status.outcome.plan_source === 'parser' ? '计划:代码解析' : '计划:模型结构化'}
+                  </span>
+                </>
+              ) : null}
             </span>
           </div>
           <div className="row wrap small" style={{ marginTop: 6 }}>
