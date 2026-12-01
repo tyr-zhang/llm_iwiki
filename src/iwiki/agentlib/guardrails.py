@@ -112,6 +112,65 @@ def verify_page_text(
     return problems
 
 
+def verify_frontmatter(slug: str, frontmatter: dict[str, Any]) -> list[str]:
+    """Header problems: invalid fields, or a type that disagrees with the path.
+
+    A page whose ``type`` does not match the directory it lives in has quietly
+    detached from its own kind — it will be listed under the wrong category,
+    linted by the wrong rules, and summarized in the wrong index section.
+    """
+    from iwiki.markdown import TYPE_DIRS
+
+    problems: list[str] = []
+    if not is_valid_slug(slug):
+        return [f"invalid slug: {slug!r}"]
+
+    header = {**frontmatter, "slug": slug}
+    header.setdefault("title", slug.split("/", 1)[-1])
+    header.setdefault("type", slug.split("/", 1)[0])
+    try:
+        validated = Frontmatter.model_validate(header)
+    except Exception as exc:
+        return [f"frontmatter does not validate: {exc}"]
+
+    declared = slug.split("/", 1)[0]
+    if validated.type != declared:
+        problems.append(f"type {validated.type!r} disagrees with slug prefix {declared!r}")
+    if TYPE_DIRS.get(validated.type) is None:
+        problems.append(f"unknown page type: {validated.type}")
+    return problems
+
+
+def verify_written_page(
+    context: WikiContext,
+    slug: str,
+    frontmatter: dict[str, Any],
+    body: str,
+    *,
+    pending_slugs: frozenset[str] = frozenset(),
+    scope_slug: str | None = None,
+    touched: set[str] | None = None,
+) -> list[str]:
+    """Every mechanical check, applied to a page as it exists on disk.
+
+    This is the enforcement path. The decorated guardrails below do the same
+    work on a model's *reported* draft, which is useful where a provider
+    supports structured editor output — but a model can misreport what it
+    wrote, and it cannot misreport the file. So the pipeline verifies the file,
+    and the checks live here once rather than twice.
+    """
+    problems = verify_page_text(
+        context, slug, frontmatter, body, pending_slugs=pending_slugs
+    )
+    problems.extend(verify_frontmatter(slug, frontmatter))
+
+    if scope_slug is not None:
+        stray = sorted((touched or set()) - {scope_slug})
+        if stray:
+            problems.append(f"run scoped to {scope_slug} also wrote: {', '.join(stray)}")
+    return problems
+
+
 @output_guardrail
 async def citation_guard(
     wrapper: RunContextWrapper[WikiContext],

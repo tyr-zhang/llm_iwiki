@@ -467,3 +467,61 @@ def test_write_tool_refuses_once_the_budget_is_blown(ctx, seeded) -> None:
     ctx.config.models.price_in_per_mtok = {"hy4": 1000.0}
     ctx.budget.record("hy4", 1_000_000, 0)
     assert ctx.budget.overage() is not None
+
+
+# --------------------------------------------------------------------------- #
+# The enforcement path: checks applied to disk, not to a self-report
+# --------------------------------------------------------------------------- #
+
+
+def test_verify_written_page_catches_type_directory_mismatch(ctx, seeded) -> None:
+    """A page whose type disagrees with its path has detached from its kind."""
+    from iwiki.agentlib.guardrails import verify_written_page
+
+    problems = verify_written_page(
+        ctx,
+        "concept/x",
+        {"title": "X", "type": "entity", "sources": ["raw/docs/karpathy-llm-wiki.md#L1"]},
+        "正文。",
+    )
+    assert any("disagrees" in problem for problem in problems)
+
+
+def test_verify_written_page_catches_a_stray_write(ctx, seeded) -> None:
+    from iwiki.agentlib.guardrails import verify_written_page
+
+    problems = verify_written_page(
+        ctx,
+        "concept/mine",
+        {"title": "X", "type": "concept", "sources": ["raw/docs/karpathy-llm-wiki.md#L1"]},
+        "正文。",
+        scope_slug="concept/mine",
+        touched={"concept/mine", "concept/not-mine"},
+    )
+    assert any("concept/not-mine" in problem for problem in problems)
+
+
+def test_verify_written_page_accepts_a_sound_page(ctx, seeded) -> None:
+    from iwiki.agentlib.guardrails import verify_written_page
+
+    assert (
+        verify_written_page(
+            ctx,
+            "concept/x",
+            {
+                "title": "X",
+                "type": "concept",
+                "sources": ["raw/docs/karpathy-llm-wiki.md#L1-L3"],
+            },
+            "见 [[concept/knowledge-compilation|知识编译]]。",
+            scope_slug="concept/x",
+            touched={"concept/x"},
+        )
+        == []
+    )
+
+
+def test_verify_frontmatter_rejects_a_bad_slug() -> None:
+    from iwiki.agentlib.guardrails import verify_frontmatter
+
+    assert verify_frontmatter("Topic/Bad_Slug", {}) == ["invalid slug: 'Topic/Bad_Slug'"]

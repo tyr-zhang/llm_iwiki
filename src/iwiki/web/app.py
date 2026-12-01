@@ -28,7 +28,7 @@ from iwiki.config import IwikiConfig
 from iwiki.context import ApprovalDecision
 from iwiki.db.embed import build_embedder
 from iwiki.db.index import DerivedDB
-from iwiki.markdown import MarkdownError, extract_wikilinks, parse_source_ref
+from iwiki.markdown import MarkdownError
 from iwiki.paths import PathViolation, relative_to_root
 from iwiki.pipelines.ingest import IngestPipeline
 from iwiki.pipelines.lint import LintPipeline
@@ -746,15 +746,3 @@ def _answer_json(outcome: Any) -> dict[str, Any]:
             else None
         ),
     }
-
-
-def _links_in_body(body: str) -> list[str]:
-    return [link.target for link in extract_wikilinks(body)]
-
-
-def _anchor_ok(repo: WikiRepo, ref: str) -> bool:
-    try:
-        parsed = parse_source_ref(ref)
-    except MarkdownError:
-        return False
-    return repo.anchor_resolves(parsed.path, parsed.anchor)

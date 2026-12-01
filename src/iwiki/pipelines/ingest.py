@@ -32,7 +32,7 @@ from typing import Any
 from agents.exceptions import AgentsException
 
 from iwiki.agentlib.factory import build_analyst, build_editor, build_structurer
-from iwiki.agentlib.guardrails import classify_injection, verify_page_text
+from iwiki.agentlib.guardrails import classify_injection, verify_written_page
 from iwiki.agentlib.structured import (
     GuardrailRejection,
     StructuredOutputError,
@@ -502,7 +502,9 @@ class IngestPipeline:
                 # Verify the page that actually landed on disk, not the model's
                 # account of it. A model can misreport what it wrote; it cannot
                 # misreport the file.
-                problems = self._verify_written_page(proposal.slug, pending)
+                problems = self._verify_written_page(
+                    proposal.slug, pending, touched=page_context.touched
+                )
                 if problems:
                     self._revert_page(proposal.slug, existed_before=existed_before)
                     emit("edit:page:rejected", {"slug": proposal.slug, "problems": problems})
@@ -525,18 +527,20 @@ class IngestPipeline:
         results = await asyncio.gather(*(edit_one(p) for p in ordered))
         return list(results)
 
-    def _verify_written_page(self, slug: str, pending: frozenset[str]) -> list[str]:
-        """Mechanically check the file the editor actually produced.
+    def _verify_written_page(
+        self, slug: str, pending: frozenset[str], *, touched: set[str] | None = None
+    ) -> list[str]:
+        """Run every mechanical check against the file the editor produced.
 
-        Same checks as ``citation_guard``, applied to disk content. Running
-        them here as well as in the guardrail is deliberate: this is the
-        version that cannot be bypassed by a model declining to return a
-        structured draft.
+        The same checks the output guardrails perform, but on disk content
+        rather than a self-report — a model can misreport what it wrote; it
+        cannot misreport the file. Running them here means the guarantees hold
+        even on a provider where structured editor output is unavailable.
         """
         page = self.repo.try_read_page(slug)
         if page is None:
             return [f"{slug}: the editor reported a write but no page is on disk"]
-        return verify_page_text(
+        return verify_written_page(
             WikiContext(
                 config=self.config,
                 repo=self.repo,
@@ -548,6 +552,8 @@ class IngestPipeline:
             page.raw_frontmatter,
             page.body,
             pending_slugs=pending,
+            scope_slug=slug,
+            touched=touched,
         )
 
     def _revert_page(self, slug: str, *, existed_before: bool) -> None:
