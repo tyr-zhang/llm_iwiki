@@ -36,8 +36,8 @@ from iwiki.agentlib.guardrails import classify_injection, verify_written_page
 from iwiki.agentlib.structured import (
     GuardrailRejection,
     StructuredOutputError,
-    research_then_structure,
     run_agent,
+    run_structured,
 )
 from iwiki.config import IwikiConfig
 from iwiki.context import ApprovalDecision, BudgetTracker, User, WikiContext
@@ -49,6 +49,7 @@ from iwiki.models import IngestPlan, ProposedLink, ProposedPage, RunRecord
 from iwiki.normalize import NormalizeResult, normalize_source, normalize_url
 from iwiki.normalize.manifest import SourceRecord
 from iwiki.paths import PathViolation, relative_to_root
+from iwiki.pipelines.plan_parser import parse_research_record
 from iwiki.repo import WikiRepo
 
 __all__ = ["IngestOutcome", "IngestPipeline", "PageResult", "ingest_source"]
@@ -92,6 +93,8 @@ class IngestOutcome:
     cached: bool = False
     quarantined: bool = False
     notes: list[str] = field(default_factory=list)
+    plan_source: str = ""
+    """``parser`` or ``structurer`` — which route produced the plan."""
     research_notes: str = ""
     """The analyst's free-text findings, kept for the log and trace viewer:
     when a plan looks wrong, the question is what the model actually read."""
@@ -272,21 +275,26 @@ class IngestPipeline:
             },
         )
         try:
-            plan, notes = await research_then_structure(
+            research = await run_agent(
                 analyst,
-                build_structurer(self.config, "plan"),
                 self._analyze_task(normalized),
                 context,
-                IngestPlan,
+                max_turns=14,
                 run_config=self.run_config,
                 stage="analyst",
-                accept=_plan_is_substantive,
             )
+            notes = str(research.final_output or "").strip()
+            plan, how = await self._structure_plan(notes, context, emit)
         except StructuredOutputError as exc:
             # A half-understood plan must never reach the wiki.
             self._record_needs_human(normalized, outcome, str(exc))
             emit("analyze:failed", {"error": str(exc)})
             return outcome
+        except AgentsException as exc:
+            self._record_needs_human(normalized, outcome, str(exc))
+            emit("analyze:failed", {"error": str(exc)})
+            return outcome
+        outcome.plan_source = how
         outcome.research_notes = notes
 
         plan = self._ensure_source_page(plan, normalized)
@@ -343,6 +351,41 @@ class IngestPipeline:
             {"commit": outcome.commit, "branch": outcome.branch, "status": outcome.status},
         )
         return outcome
+
+    async def _structure_plan(self, notes: str, context: WikiContext, emit):
+        """Turn the research record into a plan: parser first, model second.
+
+        The record format is ours (``schema/prompts/analyst.md``), so reading
+        it is deterministic work and the parser is free, instant and incapable
+        of losing entries. The LLM structurer remains as the fallback for a
+        record that did not follow the format — which is the only case where a
+        model's flexibility is actually worth paying for.
+        """
+        if not notes:
+            raise StructuredOutputError("analyst produced no findings", attempts=1)
+
+        parsed = parse_research_record(notes)
+        if _plan_is_substantive(parsed) is None:
+            emit(
+                "analyze:parsed",
+                {"how": "parser", "pages": parsed.est_pages_touched, "cost": 0.0},
+            )
+            return parsed, "parser"
+
+        context.note("research record did not parse; falling back to the LLM structurer")
+        plan = await run_structured(
+            build_structurer(self.config, "plan"),
+            _structure_fallback_task(notes),
+            context,
+            IngestPlan,
+            retries=2,
+            max_turns=2,
+            run_config=self.run_config,
+            stage="analyst:structure",
+            accept=_plan_is_substantive,
+        )
+        emit("analyze:parsed", {"how": "structurer", "pages": plan.est_pages_touched})
+        return plan, "structurer"
 
     def _ensure_source_page(
         self, plan: IngestPlan, normalized: NormalizeResult
@@ -1023,6 +1066,18 @@ def _plan_is_substantive(plan: IngestPlan) -> str | None:
         "计划里一个页面都没有。调研记录里列出的每个页面都必须出现在 "
         "entities / concepts / syntheses 里 —— 请逐条数一遍记录中的条目,"
         "把它们全部转换出来,不要漏。"
+    )
+
+
+def _structure_fallback_task(notes: str) -> str:
+    return (
+        "把下面的调研记录转换成一个 JSON 对象。\n\n"
+        "**规则:**\n"
+        "- 只使用调研记录里已有的信息,不要新增记录里没有的内容。\n"
+        "- 记录里列了几个页面,JSON 里就必须有几个。**不要漏掉任何一条。**\n"
+        "- 记录里确实没提到的字段,才留空值或空数组。\n"
+        "- 只输出 JSON 对象,不要代码块围栏,不要解释文字。\n\n"
+        f"**调研记录:**\n\n{notes}\n"
     )
 
 

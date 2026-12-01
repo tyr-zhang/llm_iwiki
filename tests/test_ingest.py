@@ -782,3 +782,81 @@ def test_structurers_carry_no_response_format(config) -> None:
         assert structurer.output_type is None, f"{kind} structurer must not set output_type"
         assert structurer.tools == [], "a structurer must not be able to fetch anything"
         assert "JSON Schema" in str(structurer.instructions)
+
+
+WELL_FORMED_RECORD = """## 源摘要
+
+一篇讨论增量索引一致性要求的短文。
+
+## 源页面
+
+- slug: source/incremental
+  title: 增量索引的代价
+  action: create
+  evidence: raw/docs/incremental.md#L1-L7
+  rationale: 本次 ingest 的源摘要页。
+
+## 概念页面
+
+- slug: concept/incremental-indexing
+  title: 增量索引
+  action: create
+  evidence: raw/docs/incremental.md#L3-L5
+  rationale: 本源提出该概念。
+
+## 链接
+
+- source/incremental -> concept/incremental-indexing : mentions
+- concept/incremental-indexing -> concept/knowledge-compilation : part_of
+
+## 矛盾
+
+无
+
+## 需要人工介入
+
+无
+"""
+
+
+async def test_well_formed_record_skips_the_llm_structurer(config, seeded, db, source) -> None:
+    """The fast path: a record in our own format is parsed, not re-derived.
+
+    Free, instant, and incapable of dropping entries — which the LLM
+    structurer demonstrably is not.
+    """
+    provider = FakeModelProvider(
+        {"hy4": [text_turn(WELL_FORMED_RECORD)]},  # one turn only: no structurer call
+        routes={
+            "这一个页面:`source/incremental`": [
+                tool_turn(_upsert("source/incremental", "增量索引的代价", SOURCE_BODY)),
+                _editor_done("source/incremental"),
+            ],
+            "这一个页面:`concept/incremental-indexing`": [
+                tool_turn(_upsert("concept/incremental-indexing", "增量索引", CONCEPT_BODY)),
+                _editor_done("concept/incremental-indexing"),
+            ],
+        },
+    )
+    pipeline = IngestPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+    outcome = await pipeline.run(source, approval=AutoApproveGate())
+
+    assert outcome.plan_source == "parser"
+    assert set(outcome.created) == {"source/incremental", "concept/incremental-indexing"}
+    # The typed edge from the record reached frontmatter.
+    page = seeded.read_page("concept/incremental-indexing")
+    assert {"to": "concept/knowledge-compilation", "kind": "part_of"} in (
+        page.raw_frontmatter.get("links_out") or []
+    )
+
+
+async def test_unparseable_record_falls_back_to_the_structurer(
+    config, seeded, db, source
+) -> None:
+    """A model that ignored the format still gets its analysis used."""
+    provider = _provider(_two_page_script())
+    pipeline = IngestPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+    outcome = await pipeline.run(source, approval=AutoApproveGate())
+
+    assert outcome.plan_source == "structurer"
+    assert outcome.created
