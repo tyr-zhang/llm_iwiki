@@ -243,7 +243,11 @@ class LintFinding(BaseModel):
     message: str = ""
     auto_fixable: bool = False
     suggested_patch: str | None = None
-    detail: dict[str, str] = Field(default_factory=dict)
+    related: list[str] = Field(
+        default_factory=list,
+        description="Other slugs or raw paths involved, e.g. the other side of a "
+        "near-duplicate pair.",
+    )
 
     @property
     def finding_id(self) -> str:
