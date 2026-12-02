@@ -81,6 +81,21 @@ class NormalizeResult:
         return self.record.path
 
 
+def _base_name(origin: Path, content_hash: str) -> str:
+    """The raw filename stem for a file ingested without an explicit name.
+
+    A Chinese file name folds to nothing ASCII, and the old fallback then named
+    every such file ``source``, so a second document silently overwrote the
+    first. When the readable part is empty the name is derived from the content
+    hash instead. Identical content maps to the same name, and different
+    content cannot collide.
+    """
+    readable = slugify(origin.stem, fallback="")
+    if readable and readable != "source":
+        return readable
+    return f"src-{content_hash[:10]}"
+
+
 def category_for(path: Path | str, *, default: str = "docs") -> str:
     """Pick the ``raw/`` subdirectory for a source."""
     suffix = Path(path).suffix.lower()
@@ -223,7 +238,7 @@ def normalize_source(
         )
 
     bucket = category or category_for(origin)
-    base = slug or slugify(origin.stem, fallback=origin.stem)
+    base = slug or _base_name(origin, original_hash)
 
     raw_dir = resolve_within(config.layout.raw, bucket)
     raw_dir.mkdir(parents=True, exist_ok=True)
