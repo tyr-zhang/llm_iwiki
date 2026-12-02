@@ -119,9 +119,15 @@ def info(root: RootOption = None) -> None:
         "derived.db",
         "present" if layout.derived_db.is_file() else "[dim]absent (run `iwiki rebuild`)[/]",
     )
-    key_state = "set" if config.api_key else "[red]missing[/]"
-    table.add_row("OPENAI_API_KEY", key_state)
-    table.add_row("OPENAI_BASE_URL", config.base_url or "[dim]default[/]")
+    from iwiki.credentials import keychain_status
+
+    for name, where in keychain_status().items():
+        shown = {
+            "keychain": "[green]system keychain[/]",
+            "environment": "[yellow]environment (fallback)[/]",
+            "missing": "[red]missing[/]",
+        }[where]
+        table.add_row(name, shown)
     console.print(table)
 
 
@@ -813,6 +819,103 @@ def trace(
             )
         if span.get("error"):
             err_console.print(f"  [red]error[/] {str(span['error'])[:200]}")
+
+
+auth_app = typer.Typer(
+    name="auth",
+    help="管理凭据。凭据存放在系统钥匙串中,不写入配置文件。",
+    no_args_is_help=True,
+)
+app.add_typer(auth_app, name="auth")
+
+
+@auth_app.command("set")
+def auth_set(
+    name: Annotated[str, typer.Argument(help="OPENAI_API_KEY 或 OPENAI_BASE_URL")],
+    value: Annotated[
+        str | None,
+        typer.Option("--value", help="直接传值。省略则交互输入,避免值留在 shell 历史里。"),
+    ] = None,
+) -> None:
+    """把一个凭据存入系统钥匙串。"""
+    from iwiki.credentials import CredentialError, set_secret
+
+    if value is None:
+        value = typer.prompt(f"{name}", hide_input=True)
+    try:
+        set_secret(name, value)
+    except CredentialError as exc:
+        err_console.print(f"[red]✗[/] {exc}")
+        raise typer.Exit(1) from exc
+    console.print(f"[green]✓[/] {name} 已存入系统钥匙串。")
+
+
+@auth_app.command("status")
+def auth_status() -> None:
+    """显示每个凭据来自哪里(不显示值)。"""
+    from iwiki.credentials import keychain_status
+
+    for name, where in keychain_status().items():
+        console.print(f"  {name:16} {where}")
+
+
+@auth_app.command("delete")
+def auth_delete(
+    name: Annotated[str, typer.Argument(help="要删除的凭据名")],
+) -> None:
+    """从系统钥匙串删除一个凭据。"""
+    from iwiki.credentials import CredentialError, delete_secret
+
+    try:
+        removed = delete_secret(name)
+    except CredentialError as exc:
+        err_console.print(f"[red]✗[/] {exc}")
+        raise typer.Exit(1) from exc
+    console.print(
+        f"[green]✓[/] 已删除 {name}。" if removed else f"[dim]{name} 未在钥匙串中。[/]"
+    )
+
+
+@app.command()
+def sync(
+    root: RootOption = None,
+    folder: Annotated[
+        list[str] | None,
+        typer.Option("--folder", help="要读取的同步目录,可重复。省略则用 iwiki.toml 中的设置。"),
+    ] = None,
+    dry_run: Annotated[
+        bool, typer.Option("--dry-run", help="只列出将要变化的文件,不写入。")
+    ] = False,
+) -> None:
+    """从云盘客户端的同步目录读取新增与变化的文件到 raw/(只读,不删除)。"""
+    from iwiki.sync import sync_directories
+
+    config = load_config(root)
+    if not folder and not config.sources.sync_dirs:
+        err_console.print(
+            "[yellow]没有配置同步目录。[/] 在 iwiki.toml 的 [sources] 中设置 sync_dirs,"
+            "或用 --folder 指定。"
+        )
+        raise typer.Exit(1)
+
+    report = sync_directories(config, folder, dry_run=dry_run)
+    for missing in report.missing_dirs:
+        err_console.print(f"[yellow]⚠[/] 同步目录不存在:{missing}")
+    for path in report.new:
+        console.print(f"  [green]+[/] {path}")
+    for path in report.changed:
+        console.print(f"  [yellow]~[/] {path}")
+    for path in report.failed:
+        err_console.print(f"  [red]✗[/] 无法读取:{path}")
+
+    verb = "将" if dry_run else ""
+    console.print(
+        f"扫描 {report.scanned} 个文件:{verb}新增 {len(report.new)},"
+        f"{verb}更新 {len(report.changed)},未变化 {report.unchanged},"
+        f"跳过未完成下载 {report.skipped_partial}。"
+    )
+    if report.needs_ingest and not dry_run:
+        console.print("下一步:[cyan]iwiki ingest <上面列出的路径>[/]")
 
 
 def main() -> None:

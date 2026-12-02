@@ -173,6 +173,20 @@ class NormalizeConfig(BaseModel):
     context window."""
 
 
+class SourcesConfig(BaseModel):
+    """Local folders that a cloud-drive client keeps in sync (design option A).
+
+    iwiki never talks to a cloud service directly. Desktop clients for Weiyun,
+    WeDrive, Nextcloud, and similar tools mirror files into a local folder, and
+    ``iwiki sync`` reads from there. This keeps credentials and network access
+    in the client, where they already live.
+    """
+
+    sync_dirs: list[str] = Field(default_factory=list)
+    """Absolute or ``~``-relative folders to read from. Read-only: iwiki never
+    writes into them."""
+
+
 @dataclass(frozen=True)
 class RepoLayout:
     """The three ownership layers on disk (design §2.1, §2.2).
@@ -272,6 +286,7 @@ class IwikiConfig:
     retrieval: RetrievalConfig = field(default_factory=RetrievalConfig)
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     normalize: NormalizeConfig = field(default_factory=NormalizeConfig)
+    sources: SourcesConfig = field(default_factory=SourcesConfig)
     language: str = "zh-CN"
     """Language the wiki is written in. Prompt assembly passes this through to
     L3 so style rules stay in the schema layer, not in code."""
@@ -282,12 +297,16 @@ class IwikiConfig:
 
     @property
     def api_key(self) -> str | None:
-        """Read from the environment on every access. Never cached to a file."""
-        return os.environ.get("OPENAI_API_KEY")
+        """From the system keychain, else the environment. Never written to disk."""
+        from iwiki.credentials import get_secret
+
+        return get_secret("OPENAI_API_KEY")
 
     @property
     def base_url(self) -> str | None:
-        return os.environ.get("OPENAI_BASE_URL")
+        from iwiki.credentials import get_secret
+
+        return get_secret("OPENAI_BASE_URL")
 
     @property
     def schema_version(self) -> int:
@@ -328,6 +347,7 @@ class IwikiConfig:
             retrieval=RetrievalConfig(**data.get("retrieval", {})),
             embedding=EmbeddingConfig(**data.get("embedding", {})),
             normalize=NormalizeConfig(**data.get("normalize", {})),
+            sources=SourcesConfig(**data.get("sources", {})),
             language=data.get("language", "zh-CN"),
         )
 

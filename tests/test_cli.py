@@ -67,10 +67,11 @@ def test_init_is_safe_to_rerun(tmp_path) -> None:
 
 
 def test_info_never_prints_the_key(cli) -> None:
+    """info reports where a credential comes from, never its value."""
     result = invoke("info")
     assert result.exit_code == 0
     assert "OPENAI_API_KEY" in result.stdout
-    assert "set" in result.stdout
+    assert "environment" in result.stdout or "system keychain" in result.stdout
     assert "test-key-not-used-offline" not in result.stdout, "the key itself must never print"
 
 

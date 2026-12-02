@@ -23,6 +23,44 @@ from iwiki.scaffold import init_knowledge_base
 
 
 @pytest.fixture(autouse=True)
+def _memory_keychain(monkeypatch: pytest.MonkeyPatch):
+    """Swap the system keychain for an in-memory store during every test.
+
+    Without this, a test would read whatever key the developer has stored in
+    their real keychain, and a test could write to it. The in-memory store is
+    empty at the start of each test and discarded at the end.
+    """
+    import keyring
+    from keyring.backend import KeyringBackend
+
+    class _Memory(KeyringBackend):
+        priority = 1
+
+        def __init__(self) -> None:
+            self._store: dict[tuple[str, str], str] = {}
+
+        def get_password(self, service, username):
+            return self._store.get((service, username))
+
+        def set_password(self, service, username, password):
+            self._store[(service, username)] = password
+
+        def delete_password(self, service, username):
+            from keyring.errors import PasswordDeleteError
+
+            if (service, username) not in self._store:
+                raise PasswordDeleteError("not found")
+            del self._store[(service, username)]
+
+    previous = keyring.get_keyring()
+    keyring.set_keyring(_Memory())
+    try:
+        yield
+    finally:
+        keyring.set_keyring(previous)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep the real gateway and the user's own settings out of the tests.
 
