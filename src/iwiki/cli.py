@@ -879,12 +879,15 @@ def auth_delete(
     from iwiki.credentials import CredentialError, canonical_name, delete_secret
 
     try:
-        removed = delete_secret(canonical_name(name))
+        canonical = canonical_name(name)
+        removed = delete_secret(canonical)
     except CredentialError as exc:
         err_console.print(f"[red]✗[/] {exc}")
         raise typer.Exit(1) from exc
+    # Show the canonical name, as `set` does: it names the entry that was
+    # actually touched, not what happened to be typed.
     console.print(
-        f"[green]✓[/] 已删除 {name}。" if removed else f"[dim]{name} 未在钥匙串中。[/]"
+        f"[green]✓[/] 已删除 {canonical}。" if removed else f"[dim]{canonical} 未在钥匙串中。[/]"
     )
 
 

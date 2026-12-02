@@ -11,6 +11,7 @@ All notable changes are recorded here. The format follows
 ### Added
 
 - Credentials are stored in the system keychain through `iwiki auth set|status|delete`. Environment variables remain as a fallback.
+- `iwiki auth set` accepts common short spellings (`BASE_URL`, `API_KEY`) and validates the value when it is stored: a base URL must be a full `http(s)://` URL, and a stray space in a pasted key is refused at entry rather than surfacing later as an auth error.
 - `iwiki sync` reads new and changed files from folders kept in sync by a cloud-drive client, read-only, with `--dry-run`.
 - The `iwiki` command is installed with `uv tool install --editable .`, so commands no longer need `uv run`.
 - Source library API and reversible source withdrawal: a preview, then one

@@ -226,6 +226,14 @@ def test_manual_ingest_of_chinese_names_does_not_collide(config, tmp_path) -> No
     assert a.record.path != b.record.path
 
 
+def test_cli_delete_reports_the_canonical_name() -> None:
+    """Deleting via a short form must name the entry actually touched."""
+    set_secret("OPENAI_BASE_URL", "https://gw.example.invalid/v1")
+    result = runner.invoke(app, ["auth", "delete", "BASE_URL"])
+    assert result.exit_code == 0
+    assert "已删除 OPENAI_BASE_URL" in result.output
+
+
 def test_auth_delete_of_absent_entry_is_not_an_error() -> None:
     """Deleting something already gone is a no-op, not a failure, as in Unix tools."""
     result = runner.invoke(app, ["auth", "delete", "OPENAI_API_KEY"])

@@ -10,6 +10,7 @@
 ### 新增
 
 - 凭据通过 `iwiki auth set|status|delete` 存入系统钥匙串，环境变量保留为后备。
+- `iwiki auth set` 接受常见简写（`BASE_URL`、`API_KEY`），并在存入时校验值：base URL 必须是完整的 `http(s)://` 地址，密钥里混入的空格会在录入时被拒绝，而不是之后以认证错误的形式出现。
 - `iwiki sync` 从云盘客户端同步的文件夹中读取新增和变化的文件，只读，支持 `--dry-run`。
 - 通过 `uv tool install --editable .` 安装 `iwiki` 命令，不再需要 `uv run`。
 - 素材库接口与可回滚的素材撤回：先预览，再以一个提交撤回，只草稿化或删除仅由该素材支撑的页面。
