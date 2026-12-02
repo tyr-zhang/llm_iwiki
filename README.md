@@ -70,29 +70,54 @@ next step. Only the analysis and writing steps call a model.
 ## Quick start
 
 ```bash
-# 1. Install
+# 1. Install the iwiki command (once)
 git clone https://github.com/tyr-zhang/llm_iwiki.git
 cd llm_iwiki
-uv sync --all-extras
+uv tool install --editable .
 
-# 2. Credentials. iwiki reads these from the environment and never writes them
-#    to disk, to git, or to logs.
-export OPENAI_API_KEY=sk-...
-export OPENAI_BASE_URL=https://api.openai.com/v1   # or any compatible gateway
+# 2. Store credentials in the system keychain (macOS Keychain, Windows Credential
+#    Manager, or Secret Service). iwiki prompts without echoing; nothing is written
+#    to iwiki.toml, git, or logs.
+iwiki auth set OPENAI_API_KEY
+iwiki auth set OPENAI_BASE_URL          # only for a non-default gateway
+iwiki auth status                       # shows where each value comes from
 
 # 3. Create a knowledge base (a separate directory, usually outside this repo)
-uv run iwiki init ~/my-wiki
+iwiki init ~/my-wiki
 cd ~/my-wiki
 
 # 4. Add a source and compile it
 cp ~/Downloads/paper.pdf raw/docs/
-uv run iwiki ingest raw/docs/paper.pdf
+iwiki ingest raw/docs/paper.pdf
 
 # 5. Ask, audit, serve
-uv run iwiki query "What is the main claim of this paper?"
-uv run iwiki lint --structural-only    # free, no model calls
-uv run iwiki serve                     # http://127.0.0.1:8787
+iwiki query "What is the main claim of this paper?"
+iwiki lint --structural-only    # free, no model calls
+iwiki serve                     # http://127.0.0.1:8787
 ```
+
+Environment variables `OPENAI_API_KEY` and `OPENAI_BASE_URL` still work as a
+fallback, for CI and containers. The keychain takes precedence when both are set.
+
+### Syncing from a cloud drive
+
+iwiki does not connect to cloud services directly. Install the desktop client of
+your drive (Weiyun, WeDrive, Nextcloud, and similar), let it sync a folder to
+your machine, and point iwiki at that folder:
+
+```toml
+# iwiki.toml
+[sources]
+sync_dirs = ["~/WeDrive/research"]
+```
+
+```bash
+iwiki sync --dry-run    # list what changed, write nothing
+iwiki sync              # copy new and changed files into raw/, read-only on the drive
+```
+
+iwiki only reads the sync folder. It never writes, moves, or deletes there, and
+skips files that are still downloading (`.part`, `.crdownload`, `~$…`).
 
 ### Commands
 
@@ -108,7 +133,7 @@ uv run iwiki serve                     # http://127.0.0.1:8787
 | `iwiki trace [run-id]` | Replay a run: which pages were read, which tools were called, token use |
 | `iwiki info` | Show the active configuration and whether credentials are set |
 
-Run `uv run iwiki <command> --help` for the full options.
+Run `iwiki <command> --help` for the full options.
 
 ## Configuration
 

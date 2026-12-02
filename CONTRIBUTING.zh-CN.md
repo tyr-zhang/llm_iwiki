@@ -86,7 +86,7 @@ uv run pytest -m live
 请使用 issue 模板。对于缺陷，最有用的信息包括：
 
 - 精确的命令及其输出；
-- iwiki 版本（`uv run iwiki --help` 可作为冒烟测试）；
+- iwiki 版本（`iwiki --help` 可作为冒烟测试）；
 - 是否涉及实时模型；
 - 如果可以分享，一份能复现问题的最小素材。
 

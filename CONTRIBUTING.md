@@ -102,7 +102,7 @@ that is normal, and not a judgement of you.
 Use the issue templates. For bugs, the most useful information is:
 
 - the exact command and the output,
-- the iwiki version (`uv run iwiki --help` is fine as a smoke test),
+- the iwiki version (`iwiki --help` is fine as a smoke test),
 - whether a live model was involved,
 - a minimal source that reproduces the problem, if you can share one.
 

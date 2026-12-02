@@ -63,28 +63,52 @@ git 仓库里的纯 Markdown，因此可读、可 diff、可回滚。
 ## 快速开始
 
 ```bash
-# 1. 安装
+# 1. 安装 iwiki 命令（只需一次）
 git clone https://github.com/tyr-zhang/llm_iwiki.git
 cd llm_iwiki
-uv sync --all-extras
+uv tool install --editable .
 
-# 2. 凭据。iwiki 只从环境变量读取，从不写入磁盘、git 或日志。
-export OPENAI_API_KEY=sk-...
-export OPENAI_BASE_URL=https://api.openai.com/v1   # 或任何兼容的网关
+# 2. 把凭据存入系统钥匙串（macOS 钥匙串、Windows 凭据管理器或 Linux Secret Service）。
+#    输入时不回显；不写入 iwiki.toml、git 或日志。
+iwiki auth set OPENAI_API_KEY
+iwiki auth set OPENAI_BASE_URL          # 仅在使用非默认网关时需要
+iwiki auth status                       # 显示每个值来自哪里
 
 # 3. 创建知识库（一个独立目录，通常在本仓库之外）
-uv run iwiki init ~/my-wiki
+iwiki init ~/my-wiki
 cd ~/my-wiki
 
 # 4. 添加素材并编译
 cp ~/Downloads/paper.pdf raw/docs/
-uv run iwiki ingest raw/docs/paper.pdf
+iwiki ingest raw/docs/paper.pdf
 
 # 5. 提问、体检、启动服务
-uv run iwiki query "这篇论文的核心论点是什么？"
-uv run iwiki lint --structural-only    # 免费，不调用模型
-uv run iwiki serve                     # http://127.0.0.1:8787
+iwiki query "这篇论文的核心论点是什么？"
+iwiki lint --structural-only    # 免费，不调用模型
+iwiki serve                     # http://127.0.0.1:8787
 ```
+
+环境变量 `OPENAI_API_KEY` 与 `OPENAI_BASE_URL` 仍可作为后备，适用于 CI 与容器。
+两者同时设置时，以钥匙串为准。
+
+### 从云盘同步素材
+
+iwiki 不直接连接任何云服务。安装你云盘的桌面客户端（微盘、坚果云、Nextcloud 等），
+让它把一个文件夹同步到本机，然后把 iwiki 指向该文件夹：
+
+```toml
+# iwiki.toml
+[sources]
+sync_dirs = ["~/微盘/研究资料"]
+```
+
+```bash
+iwiki sync --dry-run    # 列出会变化的文件，不写入
+iwiki sync              # 把新增和变化的文件复制到 raw/；对云盘只读
+```
+
+iwiki 只读取同步目录，从不在其中写入、移动或删除文件，并会跳过仍在下载中的文件
+（`.part`、`.crdownload`、`~$…`）。
 
 ### 命令
 
@@ -100,7 +124,7 @@ uv run iwiki serve                     # http://127.0.0.1:8787
 | `iwiki trace [run-id]` | 回放一次运行：读了哪些页面、调用了哪些工具、消耗了多少 token |
 | `iwiki info` | 显示当前配置，以及凭据是否已设置 |
 
-运行 `uv run iwiki <命令> --help` 查看完整选项。
+运行 `iwiki <命令> --help` 查看完整选项。
 
 ## 配置
 

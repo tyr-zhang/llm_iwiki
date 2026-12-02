@@ -10,6 +10,9 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- Credentials are stored in the system keychain through `iwiki auth set|status|delete`. Environment variables remain as a fallback.
+- `iwiki sync` reads new and changed files from folders kept in sync by a cloud-drive client, read-only, with `--dry-run`.
+- The `iwiki` command is installed with `uv tool install --editable .`, so commands no longer need `uv run`.
 - Source library API and reversible source withdrawal: a preview, then one
   commit that drafts or deletes only the pages a source alone supports.
 - Per-page update judgements: the analyst gives `update` or `unchanged` for each
@@ -28,6 +31,7 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- Ingesting a file whose name folds to nothing in ASCII (for example Chinese names) overwrote earlier sources in `raw/`. Names now derive from the content hash when the readable part is empty.
 - A dry run could write when the plan was routine, because the approval gate
   was only consulted for risky plans.
 - Wikilinks in CLI answers and lint check names were swallowed by Rich markup.
