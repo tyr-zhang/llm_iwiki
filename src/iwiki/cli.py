@@ -831,23 +831,35 @@ app.add_typer(auth_app, name="auth")
 
 @auth_app.command("set")
 def auth_set(
-    name: Annotated[str, typer.Argument(help="OPENAI_API_KEY 或 OPENAI_BASE_URL")],
+    name: Annotated[
+        str,
+        typer.Argument(
+            help="OPENAI_API_KEY 或 OPENAI_BASE_URL。也接受 BASE_URL、API_KEY 等常见写法。"
+        ),
+    ],
     value: Annotated[
         str | None,
         typer.Option("--value", help="直接传值。省略则交互输入,避免值留在 shell 历史里。"),
     ] = None,
 ) -> None:
-    """把一个凭据存入系统钥匙串。"""
-    from iwiki.credentials import CredentialError, set_secret
+    """把一个凭据存入系统钥匙串。地址会先校验格式。"""
+    from iwiki.credentials import CredentialError, canonical_name, set_secret
 
-    if value is None:
-        value = typer.prompt(f"{name}", hide_input=True)
     try:
-        set_secret(name, value)
+        canonical = canonical_name(name)
     except CredentialError as exc:
         err_console.print(f"[red]✗[/] {exc}")
         raise typer.Exit(1) from exc
-    console.print(f"[green]✓[/] {name} 已存入系统钥匙串。")
+
+    if value is None:
+        value = typer.prompt(canonical, hide_input=True)
+    try:
+        set_secret(canonical, value)
+    except CredentialError as exc:
+        err_console.print(f"[red]✗[/] {exc}")
+        raise typer.Exit(1) from exc
+    console.print(f"[green]✓[/] {canonical} 已存入系统钥匙串。")
+
 
 
 @auth_app.command("status")
@@ -864,10 +876,10 @@ def auth_delete(
     name: Annotated[str, typer.Argument(help="要删除的凭据名")],
 ) -> None:
     """从系统钥匙串删除一个凭据。"""
-    from iwiki.credentials import CredentialError, delete_secret
+    from iwiki.credentials import CredentialError, canonical_name, delete_secret
 
     try:
-        removed = delete_secret(name)
+        removed = delete_secret(canonical_name(name))
     except CredentialError as exc:
         err_console.print(f"[red]✗[/] {exc}")
         raise typer.Exit(1) from exc

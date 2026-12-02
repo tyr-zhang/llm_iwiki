@@ -48,7 +48,7 @@ def test_missing_everywhere_returns_none(monkeypatch) -> None:
 def test_unknown_names_are_refused() -> None:
     """A typo must not create an entry that no code will ever read."""
     with pytest.raises(CredentialError, match="unknown credential"):
-        set_secret("OPENAI_APIKEY", "x")
+        set_secret("OPENAI_ENDPOINTT", "x")
 
 
 def test_empty_values_are_refused() -> None:
@@ -231,3 +231,85 @@ def test_auth_delete_of_absent_entry_is_not_an_error() -> None:
     result = runner.invoke(app, ["auth", "delete", "OPENAI_API_KEY"])
     assert result.exit_code == 0
     assert "未在钥匙串中" in result.output
+
+
+# --------------------------------------------------------------------------- #
+# Base URL: aliases and value checks
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize("typed", ["BASE_URL", "base_url", "BASE-URL", "OPENAI_BASEURL"])
+def test_base_url_aliases_map_to_the_canonical_name(typed: str) -> None:
+    from iwiki.credentials import canonical_name
+
+    assert canonical_name(typed) == "OPENAI_BASE_URL"
+
+
+@pytest.mark.parametrize("typed", ["APIKEY", "API_KEY", "openai_apikey"])
+def test_api_key_aliases_map_to_the_canonical_name(typed: str) -> None:
+    from iwiki.credentials import canonical_name
+
+    assert canonical_name(typed) == "OPENAI_API_KEY"
+
+
+def test_unlisted_spellings_are_still_refused() -> None:
+    """Aliases are an explicit table. Anything not in it is not guessed at."""
+    from iwiki.credentials import canonical_name
+
+    with pytest.raises(CredentialError, match="unknown credential"):
+        canonical_name("ENDPOINT")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["api.openai.com/v1", "ftp://example.invalid/v1", "https://", "not a url"],
+)
+def test_base_url_must_be_a_full_http_url(bad: str) -> None:
+    from iwiki.credentials import validate_value
+
+    with pytest.raises(CredentialError):
+        validate_value("OPENAI_BASE_URL", bad)
+
+
+def test_base_url_trailing_slash_is_normalised() -> None:
+    from iwiki.credentials import validate_value
+
+    assert validate_value("OPENAI_BASE_URL", "https://gw.example.invalid/v1/") == (
+        "https://gw.example.invalid/v1"
+    )
+
+
+def test_api_key_with_internal_space_is_refused() -> None:
+    """A key pasted with a stray space or newline fails later as a 401; catch it now."""
+    from iwiki.credentials import validate_value
+
+    with pytest.raises(CredentialError, match="spaces or line breaks"):
+        validate_value("OPENAI_API_KEY", "sk-abc def")
+
+
+def test_api_key_is_not_forced_to_a_prefix() -> None:
+    """Compatible gateways use many key formats; a prefix test would reject valid ones."""
+    from iwiki.credentials import validate_value
+
+    assert validate_value("OPENAI_API_KEY", "gw_live_0123456789") == "gw_live_0123456789"
+
+
+def test_set_stores_the_cleaned_base_url(monkeypatch) -> None:
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    set_secret("BASE_URL", "  https://gw.example.invalid/v1/  ")
+    assert get_secret("OPENAI_BASE_URL") == "https://gw.example.invalid/v1"
+
+
+def test_cli_set_accepts_the_short_form() -> None:
+    result = runner.invoke(
+        app, ["auth", "set", "BASE_URL", "--value", "https://gw.example.invalid/v1"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "OPENAI_BASE_URL" in result.output
+
+
+def test_cli_set_rejects_a_bare_host_with_a_clear_reason() -> None:
+    result = runner.invoke(app, ["auth", "set", "BASE_URL", "--value", "api.openai.com/v1"])
+    assert result.exit_code == 1
+    assert "https://" in result.output
+    assert get_secret("OPENAI_BASE_URL") != "api.openai.com/v1"
