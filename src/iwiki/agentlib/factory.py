@@ -156,7 +156,10 @@ def build_librarian(config: IwikiConfig, *, extra: dict[str, str] | None = None)
         model=config.models.librarian,
         tools=list(QUERY_TOOLS),
         input_guardrails=[budget_guard],
-        model_settings=model_settings_for(config, reasoning=config.models.analyst_reasoning),
+        model_settings=model_settings_for(
+            config,
+            reasoning=config.models.librarian_reasoning or config.models.analyst_reasoning,
+        ),
     )
 
 

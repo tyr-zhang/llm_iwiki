@@ -563,12 +563,33 @@ async def _run_query(
     from iwiki.agentlib.tracing import install_tracing
     from iwiki.pipelines.query import QueryPipeline, archive_answer
 
+    def _describe_tool(data: dict) -> str:
+        name = str(data.get("tool", ""))
+        arguments = data.get("arguments") or {}
+        detail = arguments.get("slug") or arguments.get("q") or ""
+        labels = {
+            "read_index": "读索引",
+            "read_page": "读页面",
+            "search_wiki": "检索",
+            "grep_wiki": "正则检索",
+        }
+        return f"{labels.get(name, name)} {detail}".strip()
+
     configure_models(config)
     install_tracing(config.layout.runs)
 
     pipeline = QueryPipeline(config)
-    with console.status("[dim]检索中…[/]"):
-        outcome = await pipeline.run(question)
+    with console.status("[dim]检索中…[/]") as status:
+
+        def on_event(name: str, data: dict) -> None:
+            if name == "query:tool":
+                status.update(f"[dim]{_describe_tool(data)}[/]")
+            elif name == "query:structuring":
+                status.update("[dim]笔记格式不合模板,转用结构化模型回退…[/]")
+            elif name == "query:answer_delta":
+                status.update("[dim]撰写答案中…[/]")
+
+        outcome = await pipeline.run(question, on_event=on_event)
 
     if not outcome.ok:
         err_console.print(f"[red]✗ {outcome.status}:[/] {outcome.error}")

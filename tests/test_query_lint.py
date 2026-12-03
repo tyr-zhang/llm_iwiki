@@ -43,6 +43,21 @@ high
 no
 """
 
+# Notes whose citation names a page that does not exist: well-formed template,
+# mechanically unverifiable content.
+RESEARCH_BAD_PAGE = RESEARCH.replace(
+    "page: concept/knowledge-compilation", "page: concept/entirely-invented"
+)
+
+# Notes whose anchor points past the end of the raw file.
+RESEARCH_BAD_ANCHOR = RESEARCH.replace(
+    "raw/docs/karpathy-llm-wiki.md#L3-L5", "raw/docs/karpathy-llm-wiki.md#L900-L950"
+)
+
+# Free-form notes: no template sections, so the deterministic parser declines
+# and the structurer fallback fires.
+NOTES_FREEFORM = "这份材料讲的是知识编译:把综合的结果当作正式产物保存,而不是每次提问都从头推导。"
+
 
 def _answer(
     *,
@@ -90,7 +105,6 @@ async def test_query_answers_with_verified_citations(config, seeded, indexed) ->
                     ("read_page", {"slug": "concept/knowledge-compilation"}),
                 ),
                 text_turn(RESEARCH),
-                json_turn(_answer(gaps=["缺少大规模团队的实践数据"])),
             ]
         }
     )
@@ -100,8 +114,62 @@ async def test_query_answers_with_verified_citations(config, seeded, indexed) ->
     assert outcome.ok
     answer = outcome.answer
     assert answer.citations[0].page == "concept/knowledge-compilation"
-    assert answer.gaps == ["缺少大规模团队的实践数据"]
+    assert answer.gaps == ["缺少 2026 年之后关于知识编译在大规模团队中的实践数据"]
     assert "concept/knowledge-compilation" in outcome.pages_read
+    # The templated notes are parsed in code: no structurer model call happens.
+    assert len(provider.model("hy4").calls) == 2
+
+
+async def test_query_falls_back_to_structurer_on_unparseable_notes(
+    config, seeded, indexed
+) -> None:
+    """Notes that do not follow the template still get answered — by the model."""
+    events: list[tuple[str, dict]] = []
+    provider = FakeModelProvider(
+        {"hy4": [text_turn(NOTES_FREEFORM), json_turn(_answer())]}
+    )
+    pipeline = QueryPipeline(config, repo=seeded, db=indexed, run_config=fake_run_config(provider))
+    outcome = await pipeline.run("什么是知识编译?", on_event=lambda n, d: events.append((n, d)))
+
+    assert outcome.ok
+    assert outcome.answer.citations[0].page == "concept/knowledge-compilation"
+    # One librarian call + one structurer call.
+    assert len(provider.model("hy4").calls) == 2
+    assert ("query:structuring", {}) in events
+
+
+async def test_query_streams_progress_events(config, seeded, indexed) -> None:
+    """Tool calls and answer text reach the caller while the run is live."""
+    events: list[tuple[str, dict]] = []
+    provider = FakeModelProvider(
+        {
+            "hy4": [
+                tool_turn(
+                    ("read_index", {}),
+                    ("read_page", {"slug": "concept/knowledge-compilation"}),
+                ),
+                text_turn(RESEARCH),
+            ]
+        }
+    )
+    pipeline = QueryPipeline(config, repo=seeded, db=indexed, run_config=fake_run_config(provider))
+    outcome = await pipeline.run(
+        "什么是知识编译?", on_event=lambda name, data: events.append((name, data))
+    )
+
+    assert outcome.ok
+    names = [name for name, _ in events]
+    assert names[0] == "query:start"
+    assert ("query:tool", {"tool": "read_index", "arguments": {}}) in events
+    assert (
+        "query:tool",
+        {"tool": "read_page", "arguments": {"slug": "concept/knowledge-compilation"}},
+    ) in events
+    # The draft answer streamed before the run finished.
+    streamed = "".join(data["text"] for name, data in events if name == "query:answer_delta")
+    assert "知识编译把综合的结果当作正式产物保存" in streamed
+    assert "query:parsed" in names
+    assert "query:done" in names
 
 
 async def test_query_reads_the_index_first(config, seeded, indexed) -> None:
@@ -111,7 +179,6 @@ async def test_query_reads_the_index_first(config, seeded, indexed) -> None:
             "hy4": [
                 tool_turn(("read_index", {})),
                 text_turn(RESEARCH),
-                json_turn(_answer()),
             ]
         }
     )
@@ -125,18 +192,16 @@ async def test_query_reads_the_index_first(config, seeded, indexed) -> None:
 async def test_query_rejects_an_answer_citing_a_nonexistent_page(
     config, seeded, indexed
 ) -> None:
-    """An answer whose citation does not resolve is not an answer."""
+    """An answer whose citation does not resolve is not an answer.
+
+    The templated-notes parse path is in play here, which is the point: the
+    parser can produce a well-formed answer, but the mechanical verification
+    is still what decides whether it reaches the user.
+    """
     provider = FakeModelProvider(
         {
             "hy4": [
-                text_turn(RESEARCH),
-                json_turn(
-                    _answer(
-                        citations=[
-                            {"page": "concept/entirely-invented", "raw_anchor": None, "quote": "x"}
-                        ]
-                    )
-                ),
+                text_turn(RESEARCH_BAD_PAGE),
             ]
         }
     )
@@ -151,18 +216,7 @@ async def test_query_rejects_an_invented_raw_anchor(config, seeded, indexed) -> 
     provider = FakeModelProvider(
         {
             "hy4": [
-                text_turn(RESEARCH),
-                json_turn(
-                    _answer(
-                        citations=[
-                            {
-                                "page": "concept/knowledge-compilation",
-                                "raw_anchor": "raw/docs/karpathy-llm-wiki.md#L900-L950",
-                                "quote": "x",
-                            }
-                        ]
-                    )
-                ),
+                text_turn(RESEARCH_BAD_ANCHOR),
             ]
         }
     )
@@ -235,7 +289,11 @@ async def test_semantic_mode_degrades_to_full_text(config, seeded, indexed) -> N
 async def test_archive_is_never_automatic(config, seeded, indexed) -> None:
     """worth_archiving is a proposal; the page appears only when asked for."""
     provider = FakeModelProvider(
-        {"hy4": [text_turn(RESEARCH), json_turn(_answer(worth_archiving=True))]}
+        {
+            "hy4": [
+                text_turn(RESEARCH.replace("## 值得归档\n\nno", "## 值得归档\n\nyes")),
+            ]
+        }
     )
     pipeline = QueryPipeline(config, repo=seeded, db=indexed, run_config=fake_run_config(provider))
     outcome = await pipeline.run("问题")
@@ -255,7 +313,7 @@ async def test_archive_is_never_automatic(config, seeded, indexed) -> None:
 
 async def test_archive_refuses_an_unciteable_answer(config, seeded, indexed) -> None:
     provider = FakeModelProvider(
-        {"hy4": [text_turn(RESEARCH), json_turn(_answer(citations=[]))]}
+        {"hy4": [text_turn(NOTES_FREEFORM), json_turn(_answer(citations=[]))]}
     )
     pipeline = QueryPipeline(config, repo=seeded, db=indexed, run_config=fake_run_config(provider))
     outcome = await pipeline.run("问题")
@@ -514,7 +572,7 @@ async def test_empty_answer_triggers_a_retry(config, seeded, indexed) -> None:
     provider = FakeModelProvider(
         {
             "hy4": [
-                text_turn(RESEARCH),
+                text_turn(NOTES_FREEFORM),
                 json_turn(_answer(text="")),  # well-formed nothing
                 json_turn(_answer(text="知识编译把综合结果当作正式产物保存。")),
             ]
@@ -534,7 +592,7 @@ async def test_honest_no_answer_is_accepted(config, seeded, indexed) -> None:
     provider = FakeModelProvider(
         {
             "hy4": [
-                text_turn(RESEARCH),
+                text_turn(NOTES_FREEFORM),
                 json_turn(
                     _answer(
                         text="库里没有关于这个主题的材料。",

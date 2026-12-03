@@ -344,7 +344,10 @@ def test_query_prints_citations_and_gaps(ingest_cli, seeded, monkeypatch) -> Non
         "worth_archiving": False,
         "pages_read": [],
     }
-    ingest_cli._scripts["hy4"] = [text_turn("## 答案\n\n…"), json_turn(answer)]
+    ingest_cli._scripts["hy4"] = [
+        text_turn("这份材料讲的是知识编译,把综合结果当作正式产物保存。"),
+        json_turn(answer),
+    ]
     ingest_cli.models.clear()
 
     result = invoke("query", "什么是知识编译?")

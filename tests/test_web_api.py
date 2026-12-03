@@ -372,7 +372,14 @@ async def test_query_returns_an_answer_with_citations(config, seeded, db) -> Non
         "worth_archiving": True,
         "pages_read": [],
     }
-    provider = FakeModelProvider({"hy4": [text_turn("## 答案\n\n…"), json_turn(answer)]})
+    provider = FakeModelProvider(
+        {
+            "hy4": [
+                text_turn("这份材料讲的是知识编译,把综合结果当作正式产物保存。"),
+                json_turn(answer),
+            ]
+        }
+    )
     db.rebuild(seeded)
     app = create_app(config, run_config=fake_run_config(provider), cors=False)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:

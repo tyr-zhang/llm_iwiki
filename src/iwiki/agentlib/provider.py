@@ -37,10 +37,15 @@ from agents.items import ModelResponse, TResponseInputItem, TResponseStreamEvent
 from agents.models.interface import ModelTracing
 from agents.usage import Usage
 from openai.types.responses import (
+    Response,
+    ResponseCompletedEvent,
     ResponseFunctionToolCall,
     ResponseOutputMessage,
     ResponseOutputText,
+    ResponseTextDeltaEvent,
+    ResponseUsage,
 )
+from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails
 
 from iwiki.config import IwikiConfig
 
@@ -226,7 +231,98 @@ class FakeModel(Model):
 
         turn = self._next_turn(conversation)
         sequence = len(self.calls)
+        output = self._build_output(turn, sequence)
 
+        return ModelResponse(
+            output=output,
+            usage=Usage(
+                requests=1,
+                input_tokens=turn.tokens_in,
+                output_tokens=turn.tokens_out,
+                total_tokens=turn.tokens_in + turn.tokens_out,
+            ),
+            response_id=f"resp_{sequence}",
+        )
+
+    async def stream_response(
+        self,
+        system_instructions: str | None,
+        input: str | list[TResponseInputItem],
+        model_settings: ModelSettings,
+        tools: list[Any],
+        output_schema: Any,
+        handoffs: list[Any],
+        tracing: ModelTracing,
+        **_: Any,
+    ) -> AsyncIterator[TResponseStreamEvent]:
+        """Stream the same scripted turns, split into ~4 text deltas.
+
+        The run loop treats any stream that ends without a
+        ``response.completed`` event as a model behavior error, and folds usage
+        out of the terminal response — so this replays the *whole* turn
+        (tool calls included) inside one completed event, with the final text
+        additionally dribbled out as ``response.output_text.delta`` chunks.
+        That shape exercises the real streaming path offline: pipelines that
+        subscribe to deltas and tool events during a ``run_streamed`` run see
+        exactly what the live gateway would deliver.
+        """
+        conversation = json.dumps(input, default=str, ensure_ascii=False)
+        self.calls.append(
+            {
+                "instructions": system_instructions or "",
+                "input": input,
+                "tools": [getattr(tool, "name", repr(tool)) for tool in tools],
+                "has_output_schema": output_schema is not None,
+            }
+        )
+
+        turn = self._next_turn(conversation)
+        sequence = len(self.calls)
+        output = self._build_output(turn, sequence)
+
+        event_number = 0
+        if turn.text:
+            chunks = max(1, (len(turn.text) + 63) // 64)
+            step = max(1, len(turn.text) // chunks)
+            for start in range(0, len(turn.text), step):
+                event_number += 1
+                yield ResponseTextDeltaEvent(
+                    type="response.output_text.delta",
+                    delta=turn.text[start : start + step],
+                    item_id=f"msg_{sequence}",
+                    output_index=0,
+                    content_index=0,
+                    logprobs=[],
+                    sequence_number=event_number,
+                )
+
+        yield ResponseCompletedEvent(
+            type="response.completed",
+            sequence_number=event_number + 1,
+            response=Response(
+                id=f"resp_{sequence}",
+                created_at=1,
+                model=self.name,
+                object="response",
+                status="completed",
+                output=output,
+                parallel_tool_calls=True,
+                tool_choice="auto",
+                tools=[],
+                usage=ResponseUsage(
+                    input_tokens=turn.tokens_in,
+                    output_tokens=turn.tokens_out,
+                    total_tokens=turn.tokens_in + turn.tokens_out,
+                    input_tokens_details=InputTokensDetails(
+                        cached_tokens=0, cache_write_tokens=0, cache_write_tokens_details=None
+                    ),
+                    output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
+                ),
+            ),
+        )
+
+    def _build_output(self, turn: FakeTurn, sequence: int) -> list[Any]:
+        """The output items for one scripted turn — shared by both paths."""
         output: list[Any] = []
         for index, (tool_name, arguments) in enumerate(turn.tool_calls):
             output.append(
@@ -250,25 +346,7 @@ class FakeModel(Model):
                     ],
                 )
             )
-
-        return ModelResponse(
-            output=output,
-            usage=Usage(
-                requests=1,
-                input_tokens=turn.tokens_in,
-                output_tokens=turn.tokens_out,
-                total_tokens=turn.tokens_in + turn.tokens_out,
-            ),
-            response_id=f"resp_{sequence}",
-        )
-
-    async def stream_response(
-        self,
-        *args: Any,
-        **kwargs: Any,
-    ) -> AsyncIterator[TResponseStreamEvent]:
-        """Streaming is not scripted; the non-streaming path covers the logic."""
-        raise NotImplementedError("FakeModel does not stream; use get_response")
+        return output
 
     def get_default_model_settings(self) -> ModelSettings | None:
         return None

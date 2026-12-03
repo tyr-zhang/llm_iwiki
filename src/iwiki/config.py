@@ -13,6 +13,8 @@ the injection classifier) is design §8 lever 2.
 
 from __future__ import annotations
 
+import contextlib
+import json
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -65,6 +67,11 @@ class ModelTiers(BaseModel):
 
     analyst_reasoning: Literal["minimal", "low", "medium", "high"] | None = "high"
     editor_reasoning: Literal["minimal", "low", "medium", "high"] | None = "medium"
+    librarian_reasoning: Literal["minimal", "low", "medium", "high"] | None = None
+    """Reasoning effort for the query librarian. ``None`` follows
+    ``analyst_reasoning`` (the historical behaviour). Worth tuning separately:
+    navigation turns need almost no reasoning, and effort set for the analysis
+    job is a poor fit for the answering job."""
 
     max_output_tokens: int = 32000
     """Deliberately large. Reasoning tokens count against this limit, and the
@@ -364,6 +371,151 @@ class IwikiConfig:
             max_pages=self.retrieval.max_pages_per_query,
             max_hops=self.retrieval.max_hops,
         )
+
+    def render_current(self) -> str:
+        """Render the *current* configuration, every field, ready to reload.
+
+        Unlike :meth:`to_toml` — which renders the commented starter for
+        ``iwiki init`` — this is a faithful serializer: a round trip
+        ``load(render_current())`` reproduces the same object. It is what the
+        settings UI writes, so a field silently missing here would be a field
+        the UI destroys; the round-trip test pins that.
+
+        Comments are regenerated from the current values rather than preserved
+        from the file on disk — the file is machine-managed once the UI owns
+        it, and regenerating keeps the annotations truthful.
+        """
+        m = self.models
+
+        def prices(table: dict[str, float]) -> str:
+            if not table:
+                return "# (empty — unpriced models report $0.00, token counts still tracked)"
+            return "\n".join(f"{json.dumps(k)} = {v}" for k, v in sorted(table.items()))
+
+        def reasoning(name: str, value: str | None) -> str:
+            if value is None:
+                return f'# {name} = (unset: follows the analyst setting)'
+            return f'{name} = "{value}"'
+
+        def optional_str(name: str, value: str | None) -> str:
+            if value is None:
+                return f"# {name} = (unset)"
+            return f"{name} = {json.dumps(value)}"
+
+        def whitelist(items: tuple[str, ...]) -> str:
+            if not items:
+                return "auto_fix_whitelist = []"
+            return "auto_fix_whitelist = [" + ", ".join(json.dumps(i) for i in items) + "]"
+
+        def sync_dirs(items: list[str]) -> str:
+            if not items:
+                return "sync_dirs = []"
+            return "sync_dirs = [" + ", ".join(json.dumps(i) for i in items) + "]"
+
+        return f'''# iwiki configuration. Committed to the repo — never put secrets here.
+# Credentials live in the system keychain (iwiki auth set); the API key is
+# never written to this file. Env overrides: IWIKI_MODELS__ANALYST=gpt-5.1
+
+language = {json.dumps(self.language)}
+
+[models]
+# Tiered on purpose (design §8): the analyst's plan quality determines
+# everything downstream, so it gets the strongest model and highest effort.
+analyst   = {json.dumps(m.analyst)}
+editor    = {json.dumps(m.editor)}
+linter    = {json.dumps(m.linter)}
+librarian = {json.dumps(m.librarian)}
+injection = {json.dumps(m.injection)}
+
+{reasoning("analyst_reasoning", m.analyst_reasoning)}
+{reasoning("editor_reasoning", m.editor_reasoning)}
+{reasoning("librarian_reasoning", m.librarian_reasoning)}
+max_output_tokens = {m.max_output_tokens}
+
+# "auto" = Chat Completions when OPENAI_BASE_URL is set, Responses otherwise.
+api = {json.dumps(m.api)}
+
+# USD per million tokens. Fill these in to make the cost panel meaningful.
+[models.price_in_per_mtok]
+{prices(m.price_in_per_mtok)}
+
+[models.price_out_per_mtok]
+{prices(m.price_out_per_mtok)}
+
+[budget]
+# Tripwires, not warnings: exceeding a limit aborts the run.
+enabled            = {str(self.budget.enabled).lower()}
+max_usd_per_run    = {self.budget.max_usd_per_run}
+max_usd_per_day    = {self.budget.max_usd_per_day}
+max_tokens_per_run = {self.budget.max_tokens_per_run}
+max_tokens_per_day = {self.budget.max_tokens_per_day}
+
+[approval]
+# Graded approval. Confirmation fatigue is itself a vulnerability, so the gate
+# stays quiet for routine work and interrupts only where damage would be real.
+auto_approve               = {str(self.approval.auto_approve).lower()}
+bulk_page_threshold        = {self.approval.bulk_page_threshold}
+require_for_contradictions = {str(self.approval.require_for_contradictions).lower()}
+require_for_quarantined    = {str(self.approval.require_for_quarantined).lower()}
+# Only meaning-preserving fixes may ever run unattended (design §9).
+{whitelist(self.approval.auto_fix_whitelist)}
+
+[retrieval]
+max_pages_per_query          = {self.retrieval.max_pages_per_query}
+max_hops                     = {self.retrieval.max_hops}
+fts_candidates               = {self.retrieval.fts_candidates}
+semantic_candidates          = {self.retrieval.semantic_candidates}
+hierarchical_index_threshold = {self.retrieval.hierarchical_index_threshold}
+
+[embedding]
+# Semantic search is only a navigation fallback (design §4.3): answers always
+# come from whole pages. backend = "none" degrades semantic search to FTS.
+backend    = {json.dumps(self.embedding.backend)}
+model      = {json.dumps(self.embedding.model)}
+dimensions = {self.embedding.dimensions}
+{optional_str("base_url", self.embedding.base_url)}
+
+[normalize]
+# Never an LLM: format conversion must not quietly rewrite the source.
+pdf_backend   = {json.dumps(self.normalize.pdf_backend)}
+html_backend  = {json.dumps(self.normalize.html_backend)}
+max_source_mb = {self.normalize.max_source_mb}
+
+# Sources at or below this many characters are handed to the analyst whole.
+inline_source_chars = {self.normalize.inline_source_chars}
+fetch_timeout_s    = {self.normalize.fetch_timeout_s}
+
+[sources]
+# Read-only cloud-drive mirror folders for `iwiki sync`.
+{sync_dirs(self.sources.sync_dirs)}
+'''
+
+    def save(self) -> None:
+        """Persist the current configuration to ``iwiki.toml`` atomically.
+
+        tmp + ``os.replace`` so a crash mid-write can never leave a half-
+        written config behind — the file is either the old one or the new
+        one, never a truncated mix.
+        """
+        import tempfile
+
+        target = self.root / CONFIG_FILENAME
+        payload = self.render_current()
+        # Not a `with` on its own: the handle must close *before* os.replace
+        # on some platforms, yet stay unlinkable if the write fails.
+        handle = tempfile.NamedTemporaryFile(  # noqa: SIM115
+            "w", encoding="utf-8", dir=self.root, prefix=".iwiki.toml.", delete=False
+        )
+        try:
+            with handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(handle.name, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(handle.name)
+            raise
 
 
 # --------------------------------------------------------------------------- #

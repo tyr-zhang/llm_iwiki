@@ -35,13 +35,16 @@ from iwiki.agentlib.factory import build_librarian, build_structurer
 from iwiki.agentlib.structured import (
     GuardrailRejection,
     StructuredOutputError,
-    research_then_structure,
+    run_agent_streamed,
+    run_structured,
+    structure_task,
 )
 from iwiki.config import IwikiConfig
 from iwiki.context import AutoApproveGate, BudgetTracker, User, WikiContext
 from iwiki.db.embed import build_embedder
 from iwiki.db.index import DerivedDB
 from iwiki.models import Answer, Citation, RunRecord
+from iwiki.pipelines.answer_notes import parse_answer_notes
 from iwiki.repo import WikiRepo
 
 __all__ = ["QueryOutcome", "QueryPipeline", "answer_question", "archive_answer"]
@@ -140,17 +143,7 @@ class QueryPipeline:
 
         emit("query:start", {"question": question, "pages": self.db.page_count()})
         try:
-            answer, notes = await research_then_structure(
-                build_librarian(self.config, extra=self._runtime_facts()),
-                build_structurer(self.config, "answer"),
-                self._task(question),
-                context,
-                Answer,
-                max_turns=self.config.retrieval.max_pages_per_query + 6,
-                run_config=self.run_config,
-                stage="librarian",
-                accept=_answer_is_substantive,
-            )
+            answer, notes = await self._investigate(question, context, emit)
         except GuardrailRejection as exc:
             outcome.status = "rejected"
             outcome.error = str(exc)
@@ -212,6 +205,82 @@ class QueryPipeline:
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #
+
+    async def _investigate(self, question, context, emit) -> tuple[Answer, str]:
+        """Run the librarian streamed, then turn its notes into an ``Answer``.
+
+        The notes follow the fixed template from ``schema/prompts/query.md``
+        (答案/引用/置信度/缺口/值得归档), so the common path is a
+        deterministic, zero-token parse. The structurer model call — which on
+        the gateway this was measured against cost 81 of 130 seconds to
+        *transcribe* those notes into JSON — now runs only as a fallback when
+        the parse fails, and with one retry instead of two.
+
+        Progress is forwarded while the librarian works: every tool call
+        becomes a ``query:tool`` event, and the draft answer (text after the
+        last tool call) streams as ``query:answer_delta``. Deltas are for the
+        waiting human only; the authoritative answer is what this method
+        returns, and it still passes mechanical citation verification before
+        reaching the user.
+        """
+        draft: list[str] = []
+        pending: list[str] = []
+
+        def on_tool(name: str, arguments: dict) -> None:
+            # A tool call starts a new turn: whatever text streamed before it
+            # was pre-answer chatter, not the answer. Drop it so the draft the
+            # UI accumulates is only the final turn's text.
+            pending.clear()
+            emit("query:tool", {"tool": name, "arguments": arguments})
+
+        def on_delta(text: str) -> None:
+            pending.append(text)
+            if sum(len(part) for part in pending) >= 48:
+                emit("query:answer_delta", {"text": "".join(pending)})
+                draft.extend(pending)
+                pending.clear()
+
+        def flush() -> None:
+            if pending:
+                emit("query:answer_delta", {"text": "".join(pending)})
+                draft.extend(pending)
+                pending.clear()
+
+        research = await run_agent_streamed(
+            build_librarian(self.config, extra=self._runtime_facts()),
+            self._task(question),
+            context,
+            max_turns=self.config.retrieval.max_pages_per_query + 6,
+            run_config=self.run_config,
+            stage="librarian",
+            on_delta=on_delta,
+            on_tool=on_tool,
+        )
+        flush()
+        notes = str(research.final_output or "").strip()
+        if not notes:
+            raise StructuredOutputError(
+                "librarian: research phase produced no findings", attempts=1
+            )
+
+        parsed = parse_answer_notes(notes)
+        if parsed is not None and _answer_is_substantive(parsed) is None:
+            emit("query:parsed", {"citations": len(parsed.citations)})
+            return parsed, notes
+
+        emit("query:structuring", {})
+        answer = await run_structured(
+            build_structurer(self.config, "answer"),
+            structure_task(notes, Answer),
+            context,
+            Answer,
+            retries=1,
+            max_turns=2,
+            run_config=self.run_config,
+            stage="librarian:structure",
+            accept=_answer_is_substantive,
+        )
+        return answer, notes
 
     def _runtime_facts(self) -> dict[str, str]:
         total = self.db.page_count()

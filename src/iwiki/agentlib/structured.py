@@ -29,7 +29,13 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from agents import Agent, ModelBehaviorError, Runner
+from agents import (
+    Agent,
+    ModelBehaviorError,
+    RawResponsesStreamEvent,
+    RunItemStreamEvent,
+    Runner,
+)
 from agents.exceptions import (
     AgentsException,
     InputGuardrailTripwireTriggered,
@@ -44,7 +50,9 @@ __all__ = [
     "StructuredOutputError",
     "extract_json",
     "run_agent",
+    "run_agent_streamed",
     "run_structured",
+    "structure_task",
 ]
 
 _MAX_FEEDBACK_CHARS = 1500
@@ -115,7 +123,7 @@ async def research_then_structure[ModelT: BaseModel](
 
     structured = await run_structured(
         structurer,
-        _structure_task(notes, output_type),
+        structure_task(notes, output_type),
         context,
         output_type,
         retries=2,
@@ -127,7 +135,7 @@ async def research_then_structure[ModelT: BaseModel](
     return structured, notes
 
 
-def _structure_task(notes: str, output_type: type[BaseModel]) -> str:
+def structure_task(notes: str, output_type: type[BaseModel]) -> str:
     schema = json.dumps(output_type.model_json_schema(), ensure_ascii=False)[:6000]
     return (
         "把下面的调研记录转换成一个 JSON 对象。\n\n"
@@ -165,6 +173,75 @@ async def run_agent(
             max_turns=max_turns,
             run_config=run_config,
         )
+    except (InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered) as exc:
+        _record_usage(agent, context, getattr(exc, "run_data", None))
+        problems = _guardrail_problems(exc)
+        raise GuardrailRejection(
+            f"{stage or agent.name}: guardrail refused this output — "
+            + "; ".join(problems),
+            problems=problems,
+            stage=stage or agent.name,
+        ) from exc
+
+    _record_usage(agent, context, result)
+    return result
+
+
+async def run_agent_streamed(
+    agent: Agent[WikiContext],
+    agent_input: Any,
+    context: WikiContext,
+    *,
+    max_turns: int = 12,
+    run_config: Any = None,
+    stage: str = "",
+    on_delta=None,
+    on_tool=None,
+):
+    """Run one agent with its output streamed turn by turn.
+
+    Same contract as :func:`run_agent` — usage recorded, tripwires normalized —
+    plus two progress channels for the caller:
+
+    * ``on_delta(text)`` — raw text deltas as the model writes. Draft-quality
+      by design: the authoritative output is still the run's final result, and
+      every quality gate still applies to *that*. Deltas exist so a human
+      waiting on a minutes-long query sees the answer forming instead of a
+      spinner.
+    * ``on_tool(name, arguments)`` — a tool was called; the arguments are
+      already-parsed JSON. Emitted when the call is *made*, not when it
+      returns, which is the right moment for "reading page X…" progress.
+
+    Guardrails raise during stream iteration, so the tripwire handling wraps
+    the whole loop rather than a single await.
+    """
+    try:
+        result = Runner.run_streamed(
+            agent,
+            agent_input,
+            context=context,
+            max_turns=max_turns,
+            run_config=run_config,
+        )
+        async for event in result.stream_events():
+            if isinstance(event, RawResponsesStreamEvent):
+                raw = event.data
+                if (
+                    on_delta is not None
+                    and getattr(raw, "type", None) == "response.output_text.delta"
+                ):
+                    delta = getattr(raw, "delta", "")
+                    if delta:
+                        on_delta(delta)
+            elif isinstance(event, RunItemStreamEvent) and event.name == "tool_called" and on_tool:
+                call = getattr(event.item, "raw_item", None)
+                name = getattr(call, "name", "")
+                try:
+                    arguments = json.loads(getattr(call, "arguments", "{}") or "{}")
+                except json.JSONDecodeError:
+                    arguments = {}
+                if name:
+                    on_tool(str(name), arguments if isinstance(arguments, dict) else {})
     except (InputGuardrailTripwireTriggered, OutputGuardrailTripwireTriggered) as exc:
         _record_usage(agent, context, getattr(exc, "run_data", None))
         problems = _guardrail_problems(exc)
