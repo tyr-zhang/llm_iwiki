@@ -15,13 +15,13 @@ import asyncio
 import shutil
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import Body, FastAPI, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from iwiki.agentlib.tracing import install_tracing, list_traces, read_trace
 from iwiki.config import IwikiConfig
@@ -94,6 +94,54 @@ class PageEdit(BaseModel):
 class ContradictionResolution(BaseModel):
     status: str = "resolved"
     note: str = ""
+
+
+class SettingsModelsBody(BaseModel):
+    """The models section of a settings update.
+
+    ``extra="forbid"`` everywhere in the settings request chain: a typo'd key
+    must be a 422, not a silently ignored setting the user believes is applied.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    analyst: str | None = Field(default=None, min_length=1)
+    editor: str | None = Field(default=None, min_length=1)
+    linter: str | None = Field(default=None, min_length=1)
+    librarian: str | None = Field(default=None, min_length=1)
+    injection: str | None = Field(default=None, min_length=1)
+    api: Literal["auto", "responses", "chat_completions"] | None = None
+    analyst_reasoning: Literal["minimal", "low", "medium", "high"] | None = None
+    editor_reasoning: Literal["minimal", "low", "medium", "high"] | None = None
+    librarian_reasoning: Literal["minimal", "low", "medium", "high"] | None = None
+    max_output_tokens: int | None = Field(default=None, gt=0)
+    price_in_per_mtok: dict[str, float] | None = None
+    price_out_per_mtok: dict[str, float] | None = None
+
+
+class SettingsRetrievalBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_pages_per_query: int | None = Field(default=None, gt=0)
+    max_hops: int | None = Field(default=None, ge=0)
+    fts_candidates: int | None = Field(default=None, gt=0)
+    semantic_candidates: int | None = Field(default=None, ge=0)
+    hierarchical_index_threshold: int | None = Field(default=None, gt=0)
+
+
+class SettingsUpdateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    models: SettingsModelsBody | None = None
+    retrieval: SettingsRetrievalBody | None = None
+    language: str | None = Field(default=None, min_length=1)
+
+
+class CredentialSetBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    value: str = Field(min_length=1)
 
 
 # --------------------------------------------------------------------------- #
@@ -748,6 +796,157 @@ def create_app(
             "retrieval": config.retrieval.model_dump(),
             "embedding_backend": config.embedding.backend,
             "pages": db.page_count(),
+        }
+
+    # ------------------------------------------------------------------ #
+    # Settings — what the settings page reads and writes
+    # ------------------------------------------------------------------ #
+
+    def _runs_active() -> bool:
+        return any(state.status == "running" for state in registry.list())
+
+    def _reconfigure_models() -> bool:
+        """Re-point the SDK at the (possibly changed) credentials, if safe.
+
+        ``configure_models`` swaps the process-global client, which is read at
+        serve start and otherwise never again. Re-calling it is the only way a
+        credential or ``models.api`` change takes effect without a restart —
+        but swapping a client underneath a run in flight is a race we do not
+        take: when anything is running, we report restart-required instead.
+        """
+        if _runs_active():
+            return False
+        from iwiki.agentlib.provider import configure_models
+
+        try:
+            configure_models(config)
+        except RuntimeError:
+            # No usable credentials right now (e.g. the key was just deleted).
+            # The previously installed client keeps working; a restart will
+            # surface the problem loudly.
+            return False
+        return True
+
+    def _persist_config() -> bool:
+        """Save iwiki.toml and commit it — best-effort, only on main.
+
+        Committing is skipped on any other branch (an ingest in review, say)
+        so the settings change cannot smuggle itself into that diff; the file
+        on disk is still saved, and the next commit anywhere picks it up.
+        """
+        config.save()
+        try:
+            if repo.current_branch() != "main":
+                return False
+            with lock.held(timeout_s=5):
+                repo.commit("settings: update iwiki.toml", paths=["iwiki.toml"])
+            return True
+        except (GitError, LockTimeout, OSError):
+            return False
+
+    @app.get("/api/settings")
+    async def read_settings() -> dict[str, Any]:
+        """Everything the settings page shows. Sources only — never values."""
+        from iwiki.credentials import keychain_status
+
+        return {
+            "root": str(config.root),
+            "language": config.language,
+            "models": config.models.model_dump(),
+            "retrieval": config.retrieval.model_dump(),
+            "credentials": keychain_status(),
+            "schema_version": config.schema_version,
+        }
+
+    @app.put("/api/settings")
+    async def update_settings(update: SettingsUpdateBody) -> dict[str, Any]:
+        """Apply a settings update to the live config and persist it.
+
+        Model names, reasoning levels, prices, retrieval limits and language
+        take effect on the next run — agents are built per run from this
+        object, nothing is cached. ``models.api`` needs the client swapped,
+        which happens immediately unless a run is active.
+        """
+        applied: dict[str, list[str]] = {}
+        api_before = config.models.api
+
+        if update.models is not None:
+            body = update.models.model_dump(exclude_none=True)
+            if "price_in_per_mtok" in body or "price_out_per_mtok" in body:
+                body.setdefault("price_in_per_mtok", config.models.price_in_per_mtok)
+                body.setdefault("price_out_per_mtok", config.models.price_out_per_mtok)
+            config.models = config.models.model_copy(update=body)
+            applied["models"] = sorted(body)
+        if update.retrieval is not None:
+            body = update.retrieval.model_dump(exclude_none=True)
+            config.retrieval = config.retrieval.model_copy(update=body)
+            applied["retrieval"] = sorted(body)
+        if update.language is not None:
+            config.language = update.language
+            applied["language"] = ["language"]
+
+        api_changed = (
+            update.models is not None
+            and update.models.api is not None
+            and update.models.api != api_before
+        )
+        reconfigured = _reconfigure_models() if api_changed else None
+        committed = _persist_config()
+
+        return {
+            "applied": applied,
+            "saved": True,
+            "committed": committed,
+            "reconfigured": reconfigured,
+            "restart_required": api_changed and reconfigured is False,
+            "settings": {
+                "models": config.models.model_dump(),
+                "retrieval": config.retrieval.model_dump(),
+                "language": config.language,
+            },
+        }
+
+    @app.post("/api/settings/credentials")
+    async def set_credential(body: CredentialSetBody) -> dict[str, Any]:
+        """Store a credential in the system keychain. The value never returns."""
+        from iwiki.credentials import CredentialError, canonical_name, keychain_status, set_secret
+
+        try:
+            name = canonical_name(body.name)
+            set_secret(name, body.value)
+        except CredentialError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+        reconfigured = _reconfigure_models()
+        return {
+            "name": name,
+            "credentials": keychain_status(),
+            "reconfigured": reconfigured,
+            "restart_required": reconfigured is False,
+        }
+
+    @app.delete("/api/settings/credentials/{name}")
+    async def delete_credential(name: str) -> dict[str, Any]:
+        from iwiki.credentials import (
+            CredentialError,
+            canonical_name,
+            delete_secret,
+            keychain_status,
+        )
+
+        try:
+            canonical = canonical_name(name)
+        except CredentialError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        delete_secret(canonical)
+
+        reconfigured = _reconfigure_models()
+        return {
+            "name": canonical,
+            "deleted": True,
+            "credentials": keychain_status(),
+            "reconfigured": reconfigured,
+            "restart_required": reconfigured is False,
         }
 
     # ------------------------------------------------------------------ #
