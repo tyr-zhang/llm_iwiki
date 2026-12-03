@@ -9,6 +9,12 @@
  * preview is where the graded approval lands — high-risk proposals are listed
  * separately and must be unchecked deliberately, because a confirmation
  * dialog people click through is not a control.
+ *
+ * Runs are minutes-long, so the bench reattaches: on mount it adopts the
+ * live run from the server instead of showing an empty page. A reload or a
+ * view switch unmounts this component and drops its state, but the backend
+ * keeps the run (and its SSE stream replays every buffered event), so the
+ * workbench can pick the story back up exactly where it left off.
  */
 
 import { useMutation, useQueryClient } from '@tanstack/react-query'
@@ -159,6 +165,45 @@ export function IngestView({ onNavigate }: { onNavigate: (slug: string) => void 
       .then(() => setStage('edit'))
       .catch((error) => pushEvent('error', String(error), 'err'))
   }
+
+  // Reattach: adopt the server's live run on mount. Without this, a reload or
+  // view switch during a minutes-long ingest parks the run at its approval
+  // gate with no UI left to resolve it (the gate then times out and rejects).
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        const { live } = await api.runs()
+        const run = live.find((r) => r.op === 'ingest') // registry: newest first
+        if (cancelled || !run) return
+        if (run.status === 'running') {
+          setRunId(run.run_id)
+          // Replay drives everything: progress events, the approval card,
+          // and — once the stream finishes — outcome + diff review.
+          unsubscribe.current = subscribe(`/api/ingest/${run.run_id}/events`, (name, data) => {
+            handleEvent(name, data, run.run_id)
+          })
+          return
+        }
+        // Finished run: reattach only if its review branch still exists.
+        // A merged or discarded run has nothing left to decide.
+        const detail = await api.ingestStatus(run.run_id)
+        if (cancelled || !detail.outcome?.branch) return
+        const branchDiff = await api.diff(run.run_id).catch(() => null)
+        if (cancelled || !branchDiff) return
+        setRunId(run.run_id)
+        setStatus(detail)
+        setStage('done')
+        setDiff(branchDiff)
+      } catch {
+        // Server unreachable: an empty bench is the honest state.
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   const plan = status?.plan
   const proposals: ProposedPage[] = plan
