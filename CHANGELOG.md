@@ -10,6 +10,10 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- Web settings page (read/write `/api/settings` endpoints plus a frontend "设置" view): model tiers, reasoning levels, prices and retrieval limits apply to the next run on save and are written back to `iwiki.toml`; credentials (API key / base URL) are stored into the system keychain from the UI, write-only. Unknown config keys return 422 instead of being silently ignored. A `models.api` or credential change re-configures the client immediately when no run is active, otherwise the response says a restart is required.
+- `[models] librarian_reasoning`: the query librarian's reasoning effort can now be set independently of the analyst's (default: follow the analyst).
+- Streaming query transparency: new SSE events `query:tool` (which page is being read), `query:answer_delta` (the answer types out live), `query:parsed` / `query:structuring` (notes parsed in code / fell back to the model) — surfaced by both the CLI status line and the web chat pane.
+- The frontend is rebuilt as an Ant Design admin-console: dark icon sidebar (grouped menu + page list), top bar (page count, dark-mode toggle persisted to localStorage), and a permanently mounted chat column; `window.prompt` / `alert` are replaced by antd Modal / message.
 - Credentials are stored in the system keychain through `iwiki auth set|status|delete`. Environment variables remain as a fallback.
 - `iwiki auth set` accepts common short spellings (`BASE_URL`, `API_KEY`) and validates the value when it is stored: a base URL must be a full `http(s)://` URL, and a stray space in a pasted key is refused at entry rather than surfacing later as an auth error.
 - `iwiki sync` reads new and changed files from folders kept in sync by a cloud-drive client, read-only, with `--dry-run`.
@@ -24,6 +28,8 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- **Query latency (measured 130.5s → 60.9s, output tokens 21,467 → 8,832)**: the librarian's templated research notes are now converted into an `Answer` by a deterministic parser (`pipelines/answer_notes.py`); the structurer model call fires only as a fallback when the notes do not follow the template (retry cap 2→1). The quality gate is unchanged — citations are still verified mechanically, one by one.
+- The query prompt encourages issuing several `read_page` calls in one turn, and states that section headings are anchors parsed by code.
 - The diff review stylesheet is bundled instead of loaded from a CDN.
 - An ingest in which any planned page failed to write is reported as `partial`
   and is never merged automatically.
@@ -32,6 +38,7 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- The ingest workbench lost an in-flight task and its approval UI on page reload or view switches (the gate would then time out and auto-reject). The workbench now re-adopts the server's live run on mount: SSE replays the full progress, the approval card returns, and a finished-but-unreviewed branch is re-offered for diff review.
 - Ingesting a file whose name folds to nothing in ASCII (for example Chinese names) overwrote earlier sources in `raw/`. Names now derive from the content hash when the readable part is empty.
 - A dry run could write when the plan was routine, because the approval gate
   was only consulted for risky plans.

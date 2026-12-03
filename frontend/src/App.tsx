@@ -1,13 +1,33 @@
 /**
- * App shell: three columns — navigation, main content, agent conversation
- * (design §7.2).
+ * App shell: dark sidebar, top bar, main content, and a permanently mounted
+ * agent conversation column (design §7.2).
  *
  * The chat pane stays mounted across view changes on purpose. Asking a
  * question and then navigating to the page it cited is the core reading loop,
- * and losing the conversation on every click would break it.
+ * and losing the conversation on every click would break it. That is why it
+ * is a fixed column, not a drawer: a drawer unmounts on close.
+ *
+ * View switching stays a plain discriminated union on useState — no router.
+ * The URLs stay clean, the back button was never part of the loop, and views
+ * that hold live SSE state (the ingest workbench reattaching to a run) count
+ * on mounting fresh rather than on revisiting a URL.
  */
 
 import { useQuery } from '@tanstack/react-query'
+import {
+  ApartmentOutlined,
+  BookOutlined,
+  CloudUploadOutlined,
+  DollarOutlined,
+  HistoryOutlined,
+  InboxOutlined,
+  MedicineBoxOutlined,
+  MoonOutlined,
+  NotificationOutlined,
+  SettingOutlined,
+  SunOutlined,
+} from '@ant-design/icons'
+import { Layout, Menu, Switch, Tag, Typography } from 'antd'
 import { useMemo, useState } from 'react'
 import { api } from './api'
 import { Markdown } from './components/Markdown'
@@ -17,6 +37,8 @@ import { GraphView } from './views/GraphView'
 import { IngestView } from './views/IngestView'
 import { InboxView, LintView } from './views/InboxLintView'
 import { PageView } from './views/PageView'
+import { SettingsView } from './views/SettingsView'
+import { useThemeMode } from './theme'
 
 type View =
   | { kind: 'index' }
@@ -28,10 +50,17 @@ type View =
   | { kind: 'cost' }
   | { kind: 'trace' }
   | { kind: 'changes' }
+  | { kind: 'settings' }
+
+/** Views reachable from a menu key — everything except 'page', which needs a slug. */
+type MenuView = Exclude<View, { kind: 'page' }>
+
+const { Sider, Header, Content } = Layout
 
 export default function App() {
   const [view, setView] = useState<View>({ kind: 'index' })
-  const [search, setSearch] = useState('')
+  const [collapsed, setCollapsed] = useState(false)
+  const { mode, setMode } = useThemeMode()
 
   const pages = useQuery({ queryKey: ['pages'], queryFn: () => api.pages() })
   const inbox = useQuery({ queryKey: ['inbox'], queryFn: api.inbox, refetchInterval: 30000 })
@@ -44,122 +73,148 @@ export default function App() {
   const navigate = (slug: string) => setView({ kind: 'page', slug })
   const inboxCount = (inbox.data?.items ?? []).length
 
-  return (
-    <div className="app">
-      <nav className="nav">
-        <div className="brand">
-          iwiki
-          <small>{config.data?.pages ?? 0} 页 · schema v{config.data?.schema_version ?? '?'}</small>
-        </div>
+  const selectedKey =
+    view.kind === 'page' ? `page:${view.slug}` : view.kind
 
-        <NavItem active={view.kind === 'index'} onClick={() => setView({ kind: 'index' })}>
-          目录
-        </NavItem>
-        <NavItem active={view.kind === 'graph'} onClick={() => setView({ kind: 'graph' })}>
-          知识图谱
-        </NavItem>
-        <NavItem active={view.kind === 'changes'} onClick={() => setView({ kind: 'changes' })}>
-          最近变更
-        </NavItem>
-        <NavItem
-          active={view.kind === 'inbox'}
-          onClick={() => setView({ kind: 'inbox' })}
-          badge={inboxCount || undefined}
-          alert={inboxCount > 0}
-        >
-          收件箱
-        </NavItem>
-        <NavItem active={view.kind === 'lint'} onClick={() => setView({ kind: 'lint' })}>
-          Lint
-        </NavItem>
-
-        <div className="nav-section">操作</div>
-        <NavItem active={view.kind === 'ingest'} onClick={() => setView({ kind: 'ingest' })}>
-          Ingest 工作台
-        </NavItem>
-        <NavItem active={view.kind === 'cost'} onClick={() => setView({ kind: 'cost' })}>
-          成本
-        </NavItem>
-        <NavItem active={view.kind === 'trace'} onClick={() => setView({ kind: 'trace' })}>
-          Trace 回放
-        </NavItem>
-
-        <div className="nav-section">页面</div>
-        <input
-          placeholder="筛选…"
-          value={search}
-          onChange={(event) => setSearch(event.target.value)}
-          style={{ marginBottom: 6 }}
-        />
-        {(pages.data?.pages ?? [])
-          .filter(
-            (page) =>
-              !search ||
-              page.title.toLowerCase().includes(search.toLowerCase()) ||
-              page.slug.includes(search.toLowerCase()),
-          )
-          .slice(0, 200)
-          .map((page) => (
-            <div
-              key={page.slug}
-              className={`nav-item ${view.kind === 'page' && view.slug === page.slug ? 'active' : ''}`}
-              onClick={() => navigate(page.slug)}
+  const items = useMemo(
+    () => [
+      {
+        key: 'group-knowledge',
+        type: 'group' as const,
+        label: '知识',
+        children: [
+          { key: 'index', icon: <BookOutlined />, label: '目录' },
+          { key: 'graph', icon: <ApartmentOutlined />, label: '知识图谱' },
+          { key: 'changes', icon: <HistoryOutlined />, label: '最近变更' },
+          {
+            key: 'inbox',
+            icon: <InboxOutlined />,
+            label: (
+              <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                收件箱
+                {inboxCount > 0 ? <Tag color="red" style={{ marginInlineEnd: 0 }}>{inboxCount}</Tag> : null}
+              </span>
+            ),
+          },
+          { key: 'lint', icon: <MedicineBoxOutlined />, label: 'Lint' },
+        ],
+      },
+      {
+        key: 'group-ops',
+        type: 'group' as const,
+        label: '操作',
+        children: [
+          { key: 'ingest', icon: <CloudUploadOutlined />, label: 'Ingest 工作台' },
+          { key: 'cost', icon: <DollarOutlined />, label: '成本' },
+          { key: 'trace', icon: <NotificationOutlined />, label: 'Trace 回放' },
+          { key: 'settings', icon: <SettingOutlined />, label: '设置' },
+        ],
+      },
+      {
+        key: 'group-pages',
+        type: 'group' as const,
+        label: `页面 · ${(pages.data?.pages ?? []).length}`,
+        children: (pages.data?.pages ?? []).map((page) => ({
+          key: `page:${page.slug}`,
+          icon: <BookOutlined />,
+          label: (
+            <span
+              style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}
               title={page.slug}
             >
               <span
-                style={{
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                  fontSize: 13,
-                }}
+                style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
               >
                 {page.title}
               </span>
-              <span className="badge">{page.type.slice(0, 3)}</span>
-            </div>
-          ))}
-      </nav>
-
-      <main className="main">
-        {view.kind === 'index' ? <IndexView onNavigate={navigate} known={known} /> : null}
-        {view.kind === 'page' ? (
-          <PageView slug={view.slug} known={known} onNavigate={navigate} />
-        ) : null}
-        {view.kind === 'ingest' ? <IngestView onNavigate={navigate} /> : null}
-        {view.kind === 'graph' ? <GraphView onNavigate={navigate} /> : null}
-        {view.kind === 'inbox' ? <InboxView onNavigate={navigate} /> : null}
-        {view.kind === 'lint' ? <LintView onNavigate={navigate} /> : null}
-        {view.kind === 'cost' ? <CostView /> : null}
-        {view.kind === 'trace' ? <TraceView /> : null}
-        {view.kind === 'changes' ? <ChangesView /> : null}
-      </main>
-
-      <aside className="agent-pane">
-        <ChatPane onNavigate={navigate} />
-      </aside>
-    </div>
+              <span style={{ opacity: 0.55, fontSize: 11, flex: 'none' }}>
+                {page.type.slice(0, 3)}
+              </span>
+            </span>
+          ),
+        })),
+      },
+    ],
+    [pages.data, inboxCount],
   )
-}
 
-function NavItem({
-  children,
-  active,
-  onClick,
-  badge,
-  alert,
-}: {
-  children: React.ReactNode
-  active: boolean
-  onClick: () => void
-  badge?: number
-  alert?: boolean
-}) {
   return (
-    <div className={`nav-item ${active ? 'active' : ''}`} onClick={onClick}>
-      <span>{children}</span>
-      {badge ? <span className={`badge ${alert ? 'alert' : ''}`}>{badge}</span> : null}
-    </div>
+    <Layout style={{ height: '100vh' }}>
+      <Sider
+        collapsible
+        collapsed={collapsed}
+        onCollapse={setCollapsed}
+        width={232}
+        theme="dark"
+        style={{ overflowY: 'auto' }}
+      >
+        <Menu
+          mode="inline"
+          theme="dark"
+          selectedKeys={[selectedKey]}
+          items={items}
+          onClick={({ key }) => {
+            if (key.startsWith('page:')) navigate(key.slice(5))
+            else setView({ kind: key as MenuView['kind'] })
+          }}
+        />
+      </Sider>
+
+      <Layout>
+        <Header
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '0 20px',
+            background: 'transparent',
+            height: 52,
+            lineHeight: '52px',
+          }}
+        >
+          <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+            <Typography.Title level={4} style={{ margin: 0 }}>
+              iwiki
+            </Typography.Title>
+            <Tag>
+              {config.data?.pages ?? 0} 页 · schema v{config.data?.schema_version ?? '?'}
+            </Tag>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {config.data?.root}
+            </Typography.Text>
+          </span>
+          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Switch
+              checkedChildren={<MoonOutlined />}
+              unCheckedChildren={<SunOutlined />}
+              checked={mode === 'dark'}
+              onChange={(checked) => setMode(checked ? 'dark' : 'light')}
+            />
+          </span>
+        </Header>
+
+        <Content style={{ minHeight: 0, display: 'flex', flexDirection: 'row' }}>
+          <div className="workspace-main">
+            {view.kind === 'index' ? <IndexView onNavigate={navigate} known={known} /> : null}
+            {view.kind === 'page' ? (
+              <PageView slug={view.slug} known={known} onNavigate={navigate} />
+            ) : null}
+            {view.kind === 'ingest' ? <IngestView onNavigate={navigate} /> : null}
+            {view.kind === 'graph' ? <GraphView onNavigate={navigate} /> : null}
+            {view.kind === 'inbox' ? <InboxView onNavigate={navigate} /> : null}
+            {view.kind === 'lint' ? <LintView onNavigate={navigate} /> : null}
+            {view.kind === 'cost' ? <CostView /> : null}
+            {view.kind === 'trace' ? <TraceView /> : null}
+            {view.kind === 'changes' ? <ChangesView /> : null}
+            {view.kind === 'settings' ? <SettingsView /> : null}
+          </div>
+
+          <aside className="workspace-chat">
+            <ChatPane onNavigate={navigate} />
+          </aside>
+        </Content>
+      </Layout>
+    </Layout>
   )
 }
 

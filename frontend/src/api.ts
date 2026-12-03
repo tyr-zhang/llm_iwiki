@@ -101,6 +101,47 @@ export interface IngestOutcome {
   pages: PageResult[]
 }
 
+export interface ModelsSettings {
+  analyst: string
+  editor: string
+  linter: string
+  librarian: string
+  injection: string
+  api: string
+  analyst_reasoning: string | null
+  editor_reasoning: string | null
+  librarian_reasoning: string | null
+  max_output_tokens: number
+  price_in_per_mtok: Record<string, number>
+  price_out_per_mtok: Record<string, number>
+}
+
+export interface RetrievalSettings {
+  max_pages_per_query: number
+  max_hops: number
+  fts_candidates: number
+  semantic_candidates: number
+  hierarchical_index_threshold: number
+}
+
+export interface SettingsPayload {
+  root: string
+  language: string
+  models: ModelsSettings
+  retrieval: RetrievalSettings
+  credentials: Record<string, string>
+  schema_version: number
+}
+
+export interface SettingsUpdateResult {
+  applied: Record<string, string[]>
+  saved: boolean
+  committed: boolean
+  reconfigured: boolean | null
+  restart_required: boolean
+  settings: { models: ModelsSettings; retrieval: RetrievalSettings; language: string }
+}
+
 export interface RunStatus {
   run_id: string
   op: string
@@ -295,13 +336,52 @@ export const api = {
   log: () => request<{ log: string }>('/api/log'),
   runs: () => request<{ live: RunStatus[]; recorded: any[]; traces: string[] }>('/api/runs'),
   trace: (runId: string) => request<{ spans: any[] }>(`/api/runs/${runId}/trace`),
+  settings: () => request<SettingsPayload>('/api/settings'),
+  saveSettings: (body: {
+    models?: Partial<{
+      analyst: string
+      editor: string
+      linter: string
+      librarian: string
+      injection: string
+      api: string
+      analyst_reasoning: string | null
+      editor_reasoning: string | null
+      librarian_reasoning: string | null
+      max_output_tokens: number
+      price_in_per_mtok: Record<string, number>
+      price_out_per_mtok: Record<string, number>
+    }>
+    retrieval?: Partial<RetrievalSettings>
+    language?: string
+  }) =>
+    request<SettingsUpdateResult>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  setCredential: (name: string, value: string) =>
+    post<{
+      name: string
+      credentials: Record<string, string>
+      reconfigured: boolean
+      restart_required: boolean
+    }>('/api/settings/credentials', { name, value }),
+  deleteCredential: (name: string) =>
+    request<{ name: string; deleted: boolean; credentials: Record<string, string> }>(
+      `/api/settings/credentials/${encodeURIComponent(name)}`,
+      { method: 'DELETE' },
+    ),
 }
 
 /**
  * Subscribe to a run's SSE stream.
  *
  * Returns an unsubscribe function. The backend replays buffered events on
- * connect, so a late subscriber still sees the earlier stages.
+ * connect, so a late subscriber still sees the earlier stages — and a
+ * connection that drops mid-run is left to EventSource's native
+ * auto-reconnect: the replay then restores the full story, and the terminal
+ * `finished` event is (re)delivered. Closing on the first error would turn a
+ * transient blip into a permanently silent, stuck-looking run.
  */
 export function subscribe(
   url: string,
@@ -315,7 +395,8 @@ export function subscribe(
     'edit:start', 'edit:page:start', 'edit:page:done', 'edit:page:rejected',
     'edit:page:failed', 'edit:page:noop',
     'reconcile:start', 'reconcile:done',
-    'query:start', 'query:done', 'query:rejected', 'query:failed', 'answer',
+    'query:start', 'query:tool', 'query:answer_delta', 'query:parsed', 'query:structuring',
+    'query:done', 'query:rejected', 'query:failed', 'answer',
     'skipped', 'finished', 'end',
   ]
   for (const name of names) {
@@ -325,6 +406,5 @@ export function subscribe(
       if (name === 'end' || name === 'finished') source.close()
     })
   }
-  source.onerror = () => source.close()
   return () => source.close()
 }

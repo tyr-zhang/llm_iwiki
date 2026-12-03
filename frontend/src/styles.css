@@ -19,7 +19,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
+  html:not([data-theme='light']) {
     --bg: #15140f;
     --surface: #1d1b16;
     --surface-2: #26241d;
@@ -34,6 +34,24 @@
     --warn-soft: #332a17;
     --ok: #86c08e;
   }
+}
+
+/* The manual toggle (html[data-theme]) wins over the OS preference, so the
+   legacy variables and the antd tokens can never disagree. */
+html[data-theme='dark'] {
+  --bg: #15140f;
+  --surface: #1d1b16;
+  --surface-2: #26241d;
+  --border: #38342b;
+  --text: #ece8df;
+  --muted: #9a938a;
+  --accent: #6fbfa5;
+  --accent-soft: #1d2f2a;
+  --danger: #e08a78;
+  --danger-soft: #35211d;
+  --warn: #d6ae5c;
+  --warn-soft: #332a17;
+  --ok: #86c08e;
 }
 
 * { box-sizing: border-box; }
@@ -77,22 +95,26 @@ input, textarea, select {
 }
 textarea { font-family: var(--mono); line-height: 1.6; resize: vertical; }
 
-/* ---- layout: nav | main | agent (design §7.2) ---- */
+/* ---- layout: antd shell + workspace (design §7.2) ---- */
 
-.app {
-  display: grid;
-  grid-template-columns: 220px minmax(0, 1fr) 380px;
-  height: 100vh;
+.workspace-main {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 18px 26px;
+}
+.workspace-chat {
+  width: 400px;
+  flex: none;
+  border-left: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 @media (max-width: 1100px) {
-  .app { grid-template-columns: 180px minmax(0, 1fr); }
-  .agent-pane { display: none; }
+  .workspace-chat { display: none; }
 }
-
-.nav, .agent-pane { background: var(--surface); overflow-y: auto; }
-.nav { border-right: 1px solid var(--border); padding: 14px 10px; }
-.agent-pane { border-left: 1px solid var(--border); display: flex; flex-direction: column; }
-.main { overflow-y: auto; padding: 22px 28px; min-width: 0; }
 
 .brand { font-weight: 650; padding: 4px 10px 14px; letter-spacing: 0.02em; }
 .brand small { display: block; font-weight: 400; color: var(--muted); font-size: 11px; }
@@ -174,6 +196,19 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .chat-input { border-top: 1px solid var(--border); padding: 12px; }
 .bubble { margin-bottom: 14px; }
 .bubble.user { color: var(--muted); font-size: 13px; }
+
+.query-progress { margin: 6px 0; }
+.chat-draft {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  opacity: 0.75;
+  border-left: 2px solid var(--accent);
+  padding-left: 10px;
+}
+.chat-answer { margin-top: 6px; white-space: pre-wrap; }
+.citation-card { margin: 6px 0; cursor: pointer; }
+.citation-card .ant-card-body { padding: 8px 12px; }
+
 .citation {
   border: 1px solid var(--border); border-radius: var(--radius);
   padding: 8px 10px; margin: 6px 0; background: var(--surface-2); font-size: 12px;
