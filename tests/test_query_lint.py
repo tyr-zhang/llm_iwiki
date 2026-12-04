@@ -120,6 +120,23 @@ async def test_query_answers_with_verified_citations(config, seeded, indexed) ->
     assert len(provider.model("hy4").calls) == 2
 
 
+async def test_query_preloads_the_index_and_style(config, seeded, indexed) -> None:
+    """Latency layer 1: the index rides along with the task, and the answer
+    style reaches the librarian as a runtime fact."""
+    provider = FakeModelProvider({"hy4": [text_turn(RESEARCH)]})
+    pipeline = QueryPipeline(config, repo=seeded, db=indexed, run_config=fake_run_config(provider))
+    outcome = await pipeline.run("什么是知识编译?")
+    assert outcome.ok
+
+    model = provider.model("hy4")
+    first_task = str(model.calls[0]["input"])
+    assert "已预载" in first_task
+    assert "## 源摘要 / Sources" in first_task  # the index content itself
+    first_instructions = model.calls[0]["instructions"]
+    assert "答案风格" in first_instructions
+    assert "concise" in first_instructions
+
+
 async def test_query_falls_back_to_structurer_on_unparseable_notes(
     config, seeded, indexed
 ) -> None:

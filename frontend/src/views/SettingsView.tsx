@@ -519,6 +519,21 @@ function RetrievalCard({
               <InputNumber min={1} style={{ width: '100%' }} />
             </Form.Item>
           </Col>
+          <Col span={24}>
+            <Form.Item
+              name="answer_style"
+              label="答案风格"
+              extra="concise:答清楚即止(快)。thorough:完整综合,可归档质量(慢,输出 token 数倍)。"
+            >
+              <Radio.Group
+                options={[
+                  { value: 'concise', label: 'concise(快)' },
+                  { value: 'thorough', label: 'thorough(详)' },
+                ]}
+                optionType="button"
+              />
+            </Form.Item>
+          </Col>
         </Row>
         <Button type="primary" htmlType="submit" loading={saving} icon={<SaveOutlined />}>
           保存读取设置

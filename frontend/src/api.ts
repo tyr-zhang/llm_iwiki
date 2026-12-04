@@ -122,6 +122,7 @@ export interface RetrievalSettings {
   fts_candidates: number
   semantic_candidates: number
   hierarchical_index_threshold: number
+  answer_style: string
 }
 
 export interface SettingsPayload {

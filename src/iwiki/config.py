@@ -67,11 +67,13 @@ class ModelTiers(BaseModel):
 
     analyst_reasoning: Literal["minimal", "low", "medium", "high"] | None = "high"
     editor_reasoning: Literal["minimal", "low", "medium", "high"] | None = "medium"
-    librarian_reasoning: Literal["minimal", "low", "medium", "high"] | None = None
+    librarian_reasoning: Literal["minimal", "low", "medium", "high"] | None = "medium"
     """Reasoning effort for the query librarian. ``None`` follows
-    ``analyst_reasoning`` (the historical behaviour). Worth tuning separately:
-    navigation turns need almost no reasoning, and effort set for the analysis
-    job is a poor fit for the answering job."""
+    ``analyst_reasoning``. Defaults to ``medium`` rather than borrowing the
+    analyst's ``high``: measured traces show navigation needs almost no
+    reasoning, and the answer-writing turn burns the effort budget on
+    re-deliberating what it already found. ``high`` remains one setting away
+    for questions that deserve it."""
 
     max_output_tokens: int = 32000
     """Deliberately large. Reasoning tokens count against this limit, and the
@@ -141,6 +143,12 @@ class RetrievalConfig(BaseModel):
     hierarchical_index_threshold: int = 300
     """Page count at which ``index.md`` splits into per-category indexes
     (design §4.3). Below it, a single index is simpler and sufficient."""
+
+    answer_style: Literal["concise", "thorough"] = "concise"
+    """Answer verbosity. At ~6s per 1k output tokens, an answer that restates
+    what its own citations already quote is latency paid for nothing.
+    ``concise`` answers the question and stops; ``thorough`` writes the full
+    synthesis (archival-quality). Both must cite the same."""
 
 
 class EmbeddingConfig(BaseModel):
@@ -466,6 +474,8 @@ max_hops                     = {self.retrieval.max_hops}
 fts_candidates               = {self.retrieval.fts_candidates}
 semantic_candidates          = {self.retrieval.semantic_candidates}
 hierarchical_index_threshold = {self.retrieval.hierarchical_index_threshold}
+# concise: answer the question and stop. thorough: full synthesis.
+answer_style = {json.dumps(self.retrieval.answer_style)}
 
 [embedding]
 # Semantic search is only a navigation fallback (design §4.3): answers always

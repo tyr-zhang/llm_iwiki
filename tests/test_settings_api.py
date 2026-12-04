@@ -51,7 +51,7 @@ async def test_settings_put_applies_live_and_persists(http: AsyncClient, config)
                 "price_in_per_mtok": {"gpt-5.1": 1.25},
                 "price_out_per_mtok": {"gpt-5.1": 10.0},
             },
-            "retrieval": {"max_pages_per_query": 8},
+            "retrieval": {"max_pages_per_query": 8, "answer_style": "thorough"},
             "language": "en",
         },
     )
@@ -66,6 +66,7 @@ async def test_settings_put_applies_live_and_persists(http: AsyncClient, config)
     assert config.models.analyst == "gpt-5.1"
     assert config.models.librarian_reasoning == "medium"
     assert config.retrieval.max_pages_per_query == 8
+    assert config.retrieval.answer_style == "thorough"
     assert config.language == "en"
 
     # Persisted and faithful.

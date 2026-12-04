@@ -127,6 +127,7 @@ class SettingsRetrievalBody(BaseModel):
     fts_candidates: int | None = Field(default=None, gt=0)
     semantic_candidates: int | None = Field(default=None, ge=0)
     hierarchical_index_threshold: int | None = Field(default=None, gt=0)
+    answer_style: Literal["concise", "thorough"] | None = None
 
 
 class SettingsUpdateBody(BaseModel):

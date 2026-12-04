@@ -47,13 +47,20 @@ def test_render_round_trip_preserves_every_section(tmp_path: Path) -> None:
     assert reloaded.language == cfg.language
 
 
-def test_unset_librarian_reasoning_round_trips_to_none(tmp_path: Path) -> None:
+def test_librarian_reasoning_round_trips(tmp_path: Path) -> None:
+    """The default is its own value ("medium"), not a borrow from the analyst."""
     cfg = IwikiConfig.load(tmp_path)
-    assert cfg.models.librarian_reasoning is None
+    assert cfg.models.librarian_reasoning == "medium"
 
     (tmp_path / CONFIG_FILENAME).write_text(cfg.render_current(), encoding="utf-8")
     reloaded = IwikiConfig.load(tmp_path)
-    assert reloaded.models.librarian_reasoning is None
+    assert reloaded.models.librarian_reasoning == "medium"
+
+    # An explicit None (follow the analyst) has no TOML representation and
+    # reloads as the default — the documented, unreachable-from-UI lossiness.
+    cfg.models.librarian_reasoning = None
+    (tmp_path / CONFIG_FILENAME).write_text(cfg.render_current(), encoding="utf-8")
+    assert IwikiConfig.load(tmp_path).models.librarian_reasoning == "medium"
 
 
 def test_save_is_atomic_and_replaces_the_file(tmp_path: Path) -> None:

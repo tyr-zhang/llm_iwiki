@@ -28,6 +28,7 @@ All notable changes are recorded here. The format follows
 
 ### Changed
 
+- **Query latency, layer 2 (measured on a fixed 5-question set: aggregate -5% to -24%, simple factual questions a stable -39% (49.8s→30.2s); per-question variance is large, and output-dominated questions gain little)**: (1) the librarian's reasoning effort now defaults to its own `medium` instead of borrowing the analyst's `high` — measured navigation turns need almost no reasoning, and `high` burns ~4k reasoning tokens re-deliberating in the final turn; (2) `[retrieval] answer_style = "concise" | "thorough"` (default concise): answers answer the question and stop — no preamble, no recap, no restating quotes the citation already carries; (3) the root index is preloaded into the first turn's task (one line per page is small by construction), removing a whole read_index round-trip, with a 30k-char / hierarchical-index guard falling back to the tool flow.
 - **Query latency (measured 130.5s → 60.9s, output tokens 21,467 → 8,832)**: the librarian's templated research notes are now converted into an `Answer` by a deterministic parser (`pipelines/answer_notes.py`); the structurer model call fires only as a fallback when the notes do not follow the template (retry cap 2→1). The quality gate is unchanged — citations are still verified mechanically, one by one.
 - The query prompt encourages issuing several `read_page` calls in one turn, and states that section headings are anchors parsed by code.
 - The diff review stylesheet is bundled instead of loaded from a CDN.

@@ -284,6 +284,7 @@ class QueryPipeline:
 
     def _runtime_facts(self) -> dict[str, str]:
         total = self.db.page_count()
+        style = self.config.retrieval.answer_style
         return {
             "今天的日期": date.today().isoformat(),
             "库中页面数": str(total),
@@ -297,14 +298,39 @@ class QueryPipeline:
             "语义检索": (
                 "可用" if self.db.embedder.enabled else "未配置,semantic 模式会自动回落全文检索"
             ),
+            "答案风格": (
+                "concise —— 把问题答清楚即止:不铺垫、不总结收尾、不复述引用原文"
+                "(原文摘录属于「引用」小节的 quote 字段,写进正文等于同一内容付两遍 token)"
+                if style == "concise"
+                else "thorough —— 完整综合展开,可归档质量"
+            ),
         }
 
     def _task(self, question: str) -> str:
         return (
             f"请回答这个问题,并带上引用。\n\n**问题:**{question}\n\n"
-            "按你的工作手册:先 read_index 选候选页,再 read_page 读全文,"
-            "顺 [[链接]] 展开 1–2 跳;index 导航不够时才用 search_wiki 兜底。"
+            "按你的工作手册:从下方已预载的索引选候选页,再 read_page 读全文,"
+            "顺 [[链接]] 展开 1–2 跳;index 导航不够时才用 search_wiki 兜底。\n"
+            + self._inline_index()
         )
+
+    def _inline_index(self) -> str:
+        """Preload the root index into the task itself (latency layer 1).
+
+        Reading the index costs a full model round-trip, yet the index is one
+        line per page — small enough to hand over with the question. The
+        model still consults the same directory; it just arrives before the
+        first turn instead of after it. Guarded by a size cap: an oversized
+        root index keeps the tool flow, where category indexes can be pulled
+        on demand.
+        """
+        try:
+            text = self.config.layout.index_md.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+        if not text or len(text) > 30_000:
+            return ""
+        return f"\n---\n\n# 索引(已预载;无需再 read_index 读根索引)\n\n{text}\n"
 
     def _verify_citations(self, answer: Answer) -> list[str]:
         """Check every citation against the filesystem.
