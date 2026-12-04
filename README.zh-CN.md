@@ -62,11 +62,29 @@ git 仓库里的纯 Markdown，因此可读、可 diff、可回滚。
 
 ## 快速开始
 
+### 一键安装(macOS / Windows)
+
+clone 本仓库后,双击脚本或执行一条命令即可:
+
+| 平台 | 双击 | 命令 |
+| --- | --- | --- |
+| macOS(也支持 Linux) | 在 Finder 里双击 `scripts/install.command` | `bash scripts/install.sh` |
+| Windows | 双击 `scripts\install.cmd` | `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` |
+
+脚本会:缺 [uv](https://docs.astral.sh/uv/) 就装 uv → 用 uv 装好托管的 Python 3.13
+(不要求系统 Python)→ 带 `web` 与 `normalize` extra 安装 `iwiki` 命令(`serve` 与
+Web 上传/PDF 转换都靠它们)→ 有 Node.js 20+ 时构建前端(新 clone 不含构建产物)→
+跑一遍 `iwiki --help` 自检。可重复执行;**不会**代你存凭据或创建知识库,
+请接着做下面的第 2 步。因为是可编辑安装,**这个仓库目录不要删除**。
+
+### 手动安装
+
 ```bash
 # 1. 安装 iwiki 命令（只需一次）
 git clone https://github.com/tyr-zhang/llm_iwiki.git
 cd llm_iwiki
-uv tool install --editable .
+uv tool install --editable '.[web,normalize]'   # web 用于 serve,normalize 用于上传/PDF
+cd frontend && npm ci && npm run build         # 需要 Web 界面时才执行
 
 # 2. 把凭据存入系统钥匙串（macOS 钥匙串、Windows 凭据管理器或 Linux Secret Service）。
 #    输入时不回显；不写入 iwiki.toml、git 或日志。

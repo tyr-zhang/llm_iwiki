@@ -69,11 +69,30 @@ next step. Only the analysis and writing steps call a model.
 
 ## Quick start
 
+### One-click install (macOS / Windows)
+
+Clone the repo, then run one command — or double-click the script:
+
+| Platform | Double-click | Command |
+| --- | --- | --- |
+| macOS (Linux too) | `scripts/install.command` in Finder | `bash scripts/install.sh` |
+| Windows | `scripts\install.cmd` | `powershell -ExecutionPolicy Bypass -File scripts\install.ps1` |
+
+The script installs [uv](https://docs.astral.sh/uv/) if missing, provisions a
+uv-managed Python 3.13, installs `iwiki` with the `web` and `normalize` extras
+(needed for `iwiki serve` and file uploads), builds the frontend when Node.js
+20+ is available, and checks that `iwiki --help` runs. It is safe to re-run. It
+does **not** store credentials or create a knowledge base — continue with step
+2 below. Keep this repository on disk: the install is editable.
+
+### Manual install
+
 ```bash
 # 1. Install the iwiki command (once)
 git clone https://github.com/tyr-zhang/llm_iwiki.git
 cd llm_iwiki
-uv tool install --editable .
+uv tool install --editable '.[web,normalize]'   # web = serve, normalize = uploads/PDFs
+cd frontend && npm ci && npm run build         # only if you want the Web UI
 
 # 2. Store credentials in the system keychain (macOS Keychain, Windows Credential
 #    Manager, or Secret Service). iwiki prompts without echoing; nothing is written

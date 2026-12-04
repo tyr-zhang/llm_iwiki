@@ -10,6 +10,7 @@ All notable changes are recorded here. The format follows
 
 ### Added
 
+- One-click install scripts for macOS/Linux (`scripts/install.sh`, double-clickable `scripts/install.command`) and Windows (`scripts/install.ps1`, double-clickable `scripts/install.cmd`): install uv if missing, provision a uv-managed Python 3.13, install `iwiki` with the `web` and `normalize` extras, build the frontend when Node.js is available, and smoke-test `iwiki --help`. Idempotent; never prompts for credentials or creates a knowledge base.
 - Web settings page (read/write `/api/settings` endpoints plus a frontend "设置" view): model tiers, reasoning levels, prices and retrieval limits apply to the next run on save and are written back to `iwiki.toml`; credentials (API key / base URL) are stored into the system keychain from the UI, write-only. Unknown config keys return 422 instead of being silently ignored. A `models.api` or credential change re-configures the client immediately when no run is active, otherwise the response says a restart is required.
 - `[models] librarian_reasoning`: the query librarian's reasoning effort can now be set independently of the analyst's (default: follow the analyst).
 - Streaming query transparency: new SSE events `query:tool` (which page is being read), `query:answer_delta` (the answer types out live), `query:parsed` / `query:structuring` (notes parsed in code / fell back to the model) — surfaced by both the CLI status line and the web chat pane.
@@ -39,6 +40,7 @@ All notable changes are recorded here. The format follows
 
 ### Fixed
 
+- Quick-start instructions installed the tool without the `web`/`normalize` extras, so `iwiki serve` failed with `No module named 'fastapi'` and every Web upload failed at the normalize step. The READMEs and install scripts now use `uv tool install --editable '.[web,normalize]'`.
 - The ingest workbench lost an in-flight task and its approval UI on page reload or view switches (the gate would then time out and auto-reject). The workbench now re-adopts the server's live run on mount: SSE replays the full progress, the approval card returns, and a finished-but-unreviewed branch is re-offered for diff review.
 - Ingesting a file whose name folds to nothing in ASCII (for example Chinese names) overwrote earlier sources in `raw/`. Names now derive from the content hash when the readable part is empty.
 - A dry run could write when the plan was routine, because the approval gate

@@ -9,6 +9,7 @@
 
 ### 新增
 
+- macOS/Linux 一键安装脚本（`scripts/install.sh`，可双击的 `scripts/install.command`）与 Windows 一键安装脚本（`scripts/install.ps1`，可双击的 `scripts/install.cmd`）：自动补装 uv、用 uv 装好托管的 Python 3.13、带 `web` 与 `normalize` extra 安装 `iwiki`、有 Node.js 时构建前端、最后跑 `iwiki --help` 自检。可重复执行，绝不代存凭据或自动创建知识库。
 - Web 设置页（`/api/settings` 的读写端点 + 前端「设置」视图）：模型分层、推理档、单价、读取限制在保存后对下一次运行即时生效并写回 `iwiki.toml`；凭据（API Key / Base URL）从界面存入系统钥匙串，值只写不读。未知配置键返回 422 而不是被静默忽略。`models.api` 或凭据变更会在无任务运行时即时重配客户端，否则提示需要重启。
 - `[models] librarian_reasoning`：查询馆员的推理档可独立于分析档设置（默认沿用分析档）。
 - 查询的流式透明化：SSE 新增 `query:tool`（正在读哪一页）、`query:answer_delta`（答案逐字流入）、`query:parsed` / `query:structuring`（笔记被代码解析 / 回退到模型）事件，命令行与 Web 对话面板都会实时展示。
@@ -34,6 +35,7 @@
 
 ### 修复
 
+- 快速开始里的安装命令少了 `web`/`normalize` extra，导致 `iwiki serve` 报 `No module named 'fastapi'`、Web 上传全部在转换步骤报错。README 与安装脚本现已统一为 `uv tool install --editable '.[web,normalize]'`。
 - Ingest 工作台在页面刷新或视图切换后会丢失进行中的任务与审批入口（闸门随后超时自动拒绝）。现在工作台挂载时会重新认领服务器上活着的运行：SSE 重放完整进度、恢复审批卡片，也覆盖跑完等待终审的分支。
 - 文件名在 ASCII 下无可读部分时（例如中文文件名），后面的素材会覆盖 `raw/` 中先前的素材。现在此时名字由内容哈希生成。
 - 当计划是常规计划时，干运行（dry run）仍可能写入：审批闸门只在计划有风险时才被咨询。
