@@ -9,6 +9,7 @@
 
 ### 新增
 
+- 侧栏搜索框与搜索视图：`/api/search`（SQLite FTS，零 token，馆员兜底用的是同一个索引）此前在阅读界面没有入口，现在补上。短查询与后端一样走 LIKE 回退。
 - macOS/Linux 一键安装脚本（`scripts/install.sh`，可双击的 `scripts/install.command`）与 Windows 一键安装脚本（`scripts/install.ps1`，可双击的 `scripts/install.cmd`）：自动补装 uv、用 uv 装好托管的 Python 3.13、带 `web` 与 `normalize` extra 安装 `iwiki`、有 Node.js 时构建前端、最后跑 `iwiki --help` 自检。可重复执行，绝不代存凭据或自动创建知识库。
 - Web 设置页（`/api/settings` 的读写端点 + 前端「设置」视图）：模型分层、推理档、单价、读取限制在保存后对下一次运行即时生效并写回 `iwiki.toml`；凭据（API Key / Base URL）从界面存入系统钥匙串，值只写不读。未知配置键返回 422 而不是被静默忽略。`models.api` 或凭据变更会在无任务运行时即时重配客户端，否则提示需要重启。
 - `[models] librarian_reasoning`：查询馆员的推理档可独立于分析档设置（默认沿用分析档）。
@@ -25,6 +26,8 @@
 
 ### 变更
 
+- 对话答案按 Markdown 渲染：查询提示词早就要求馆员在正文里写 `[[slug|显示名]]` 双链（「前端会渲染成可点的引用卡片」），但对话面板此前画的是 pre-wrap 纯文本，括号直接裸露。现在答案走与页面相同的渲染组件，死链照常标红。
+- 素材上传与格式转换移出事件循环（`run_in_threadpool`）：此前一次数秒的 PDF 转换会卡住服务器上所有 SSE 流，包括另一个标签页里正在观摩的 ingest 运行。
 - **查询再提速（5 题固定集实测：聚合 -5%~-24%，简单事实型问题稳定 -39%（49.8s→30.2s）；单题运行方差大，输出主导型问题受益有限）**：① 馆员推理档默认从「跟随分析档 high」改为独立的 `medium`（实测导航几乎不需要推理，high 档在最终轮空烧约 4k 推理 token）；② `[retrieval] answer_style = "concise" | "thorough"`（默认 concise）——答案答清楚即止，不再铺垫、总结、在正文里复述引用原文（quote 字段已有，写两遍等于同一内容付两遍 token）；③ 根索引直接预载进首轮任务文本（每页一行的目录本就足够小），省掉一整个 read_index 往返，超 30k 字符或分层索引时自动退回工具流程。
 - **查询提速（实测 130.5s → 60.9s，输出 token 21,467 → 8,832）**：馆员的模板化研究笔记现在由确定性解析器（`pipelines/answer_notes.py`）转换为 `Answer`，structurer 模型调用只在笔记不合模板时作为回退触发（重试上限 2→1）。质量闸门不变：引用仍逐条机械校验。
 - 查询提示词引导一轮并行发出多个 `read_page`，并说明小节标题是机器解析的锚点。

@@ -22,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
 
 from iwiki.agentlib.tracing import install_tracing, list_traces, read_trace
 from iwiki.config import IwikiConfig
@@ -214,11 +215,17 @@ def create_app(
         except PathViolation as exc:
             raise HTTPException(400, str(exc)) from exc
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("wb") as handle:
-            shutil.copyfileobj(file.file, handle)
+
+        def write() -> int:
+            with target.open("wb") as handle:
+                shutil.copyfileobj(file.file, handle)
+            return target.stat().st_size
+
+        # Copy off the event loop: a large upload must not stall every other
+        # connected client's SSE stream while bytes are moving.
         return {
             "source_id": relative_to_root(config.root, target),
-            "bytes": target.stat().st_size,
+            "bytes": await run_in_threadpool(write),
         }
 
     @app.post("/api/sources/normalize")
@@ -229,12 +236,12 @@ def create_app(
         """Convert a source and return the Markdown for review. No LLM involved."""
         from iwiki.normalize import ConversionError, normalize_source, normalize_url
 
+        normalize = normalize_url if is_url else normalize_source
         try:
-            result = (
-                normalize_url(source, config)
-                if is_url
-                else normalize_source(source, config)
-            )
+            # PDF/HTML extraction is seconds of synchronous CPU — pymupdf4llm
+            # reads the whole document. Off the event loop, or every SSE
+            # stream the server holds stalls until the conversion finishes.
+            result = await run_in_threadpool(normalize, source, config)
         except ConversionError as exc:
             raise HTTPException(400, str(exc)) from exc
         text = result.markdown_path.read_text(encoding="utf-8")

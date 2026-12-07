@@ -37,6 +37,7 @@ import { GraphView } from './views/GraphView'
 import { IngestView } from './views/IngestView'
 import { InboxView, LintView } from './views/InboxLintView'
 import { PageView } from './views/PageView'
+import { SearchView } from './views/SearchView'
 import { SettingsView } from './views/SettingsView'
 import { useThemeMode } from './theme'
 
@@ -50,16 +51,18 @@ type View =
   | { kind: 'cost' }
   | { kind: 'trace' }
   | { kind: 'changes' }
+  | { kind: 'search'; q: string }
   | { kind: 'settings' }
 
-/** Views reachable from a menu key — everything except 'page', which needs a slug. */
-type MenuView = Exclude<View, { kind: 'page' }>
+/** Views reachable from a menu key — 'page' needs a slug, 'search' needs a query. */
+type MenuView = Exclude<View, { kind: 'page' } | { kind: 'search' }>
 
 const { Sider, Header, Content } = Layout
 
 export default function App() {
   const [view, setView] = useState<View>({ kind: 'index' })
   const [collapsed, setCollapsed] = useState(false)
+  const [searchText, setSearchText] = useState('')
   const { mode, setMode } = useThemeMode()
 
   const pages = useQuery({ queryKey: ['pages'], queryFn: () => api.pages() })
@@ -148,6 +151,18 @@ export default function App() {
         theme="dark"
         style={{ overflowY: 'auto' }}
       >
+        <input
+          className="side-search"
+          placeholder="搜索…"
+          aria-label="搜索知识库"
+          value={searchText}
+          onChange={(event) => setSearchText(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && searchText.trim()) {
+              setView({ kind: 'search', q: searchText.trim() })
+            }
+          }}
+        />
         <Menu
           mode="inline"
           theme="dark"
@@ -206,11 +221,14 @@ export default function App() {
             {view.kind === 'cost' ? <CostView /> : null}
             {view.kind === 'trace' ? <TraceView /> : null}
             {view.kind === 'changes' ? <ChangesView /> : null}
+            {view.kind === 'search' ? (
+              <SearchView key={view.q} initialQuery={view.q} onNavigate={navigate} />
+            ) : null}
             {view.kind === 'settings' ? <SettingsView /> : null}
           </div>
 
           <aside className="workspace-chat">
-            <ChatPane onNavigate={navigate} />
+            <ChatPane onNavigate={navigate} known={known} />
           </aside>
         </Content>
       </Layout>

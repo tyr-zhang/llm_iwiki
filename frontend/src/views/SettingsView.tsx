@@ -466,7 +466,7 @@ function CredentialsCard({
         }}
         confirmLoading={setCredential.isPending}
         okButtonProps={{ disabled: !value.trim() }}
-        destroyOnClose
+        destroyOnHidden
       >
         <Input.Password
           autoFocus

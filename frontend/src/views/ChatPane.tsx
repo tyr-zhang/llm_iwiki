@@ -27,6 +27,7 @@ import {
 } from 'antd'
 import { useEffect, useRef, useState } from 'react'
 import { api, QueryStatus, subscribe } from '../api'
+import { Markdown } from '../components/Markdown'
 
 interface Turn {
   question: string
@@ -37,7 +38,13 @@ interface Turn {
   draft: string
 }
 
-export function ChatPane({ onNavigate }: { onNavigate: (slug: string) => void }) {
+export function ChatPane({
+  onNavigate,
+  known,
+}: {
+  onNavigate: (slug: string) => void
+  known: Set<string>
+}) {
   const client = useQueryClient()
   const { message } = AntdApp.useApp()
   const [question, setQuestion] = useState('')
@@ -157,8 +164,14 @@ export function ChatPane({ onNavigate }: { onNavigate: (slug: string) => void })
 
             {turn.result?.answer ? (
               <>
+                {/*
+                  The librarian is told to write [[slug|显示名]] wikilinks in the
+                  answer "because the frontend renders them clickable" (schema
+                  prompts/query.md). The Markdown component is what makes that
+                  promise true; raw text with visible brackets is how it breaks.
+                */}
                 <div className="chat-answer">
-                  {turn.result.answer.text}
+                  <Markdown text={turn.result.answer.text} known={known} onNavigate={onNavigate} />
                 </div>
 
                 {turn.result.answer.citations.map((citation, position) => (
@@ -259,7 +272,7 @@ export function ChatPane({ onNavigate }: { onNavigate: (slug: string) => void })
         onOk={submitArchive}
         okText="归档"
         cancelText="取消"
-        destroyOnClose
+        destroyOnHidden
       >
         <Form
           form={archiveForm}

@@ -116,23 +116,15 @@ textarea { font-family: var(--mono); line-height: 1.6; resize: vertical; }
   .workspace-chat { display: none; }
 }
 
-.brand { font-weight: 650; padding: 4px 10px 14px; letter-spacing: 0.02em; }
-.brand small { display: block; font-weight: 400; color: var(--muted); font-size: 11px; }
-
-.nav-item {
-  display: flex; justify-content: space-between; align-items: center; gap: 8px;
-  padding: 7px 10px; border-radius: var(--radius); cursor: pointer; color: var(--text);
+.side-search {
+  display: block; margin: 10px 14px 6px; width: calc(100% - 28px);
+  padding: 5px 10px; border-radius: var(--radius);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08); color: #fff;
+  font: inherit; font-size: 13px;
 }
-.nav-item:hover { background: var(--surface-2); }
-.nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.nav-section { padding: 14px 10px 4px; font-size: 11px; color: var(--muted);
-  text-transform: uppercase; letter-spacing: 0.08em; }
-
-.badge {
-  min-width: 20px; text-align: center; padding: 0 6px; border-radius: 10px;
-  background: var(--surface-2); color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums;
-}
-.badge.alert { background: var(--danger-soft); color: var(--danger); }
+.side-search::placeholder { color: rgba(255, 255, 255, 0.45); }
+.side-search:focus { outline: none; border-color: var(--accent); }
 
 /* ---- shared pieces ---- */
 
@@ -205,7 +197,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   border-left: 2px solid var(--accent);
   padding-left: 10px;
 }
-.chat-answer { margin-top: 6px; white-space: pre-wrap; }
+.chat-answer { margin-top: 6px; }
 .citation-card { margin: 6px 0; cursor: pointer; }
 .citation-card .ant-card-body { padding: 8px 12px; }
 
