@@ -10,6 +10,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../api'
+import { useThemeMode } from '../theme'
 
 const TYPE_COLORS: Record<string, string> = {
   source: '#8a8f98',
@@ -22,6 +23,7 @@ export function GraphView({ onNavigate }: { onNavigate: (slug: string) => void }
   const container = useRef<HTMLDivElement>(null)
   const [filter, setFilter] = useState<'all' | 'orphans' | 'hubs' | 'contradicts'>('all')
   const [selected, setSelected] = useState<string | null>(null)
+  const { mode } = useThemeMode()
   const graph = useQuery({ queryKey: ['graph'], queryFn: api.graph })
 
   useEffect(() => {
@@ -32,6 +34,14 @@ export function GraphView({ onNavigate }: { onNavigate: (slug: string) => void }
     import('cytoscape').then(({ default: cytoscape }) => {
       if (cancelled || !container.current) return
       const { nodes, edges } = graph.data!
+
+      // Cytoscape styles cannot reference CSS variables, so the neutrals are
+      // read from the live palette once per (re)build — `mode` is a
+      // dependency, which is what makes a theme toggle re-render the graph.
+      // The accents below are saturated mid-tones readable on both themes.
+      const styles = getComputedStyle(document.documentElement)
+      const muted = styles.getPropertyValue('--muted').trim() || '#6f6a62'
+      const line = styles.getPropertyValue('--border').trim() || '#e3dfd8'
 
       const visible = new Set(
         nodes
@@ -83,7 +93,7 @@ export function GraphView({ onNavigate }: { onNavigate: (slug: string) => void }
                 TYPE_COLORS[element.data('type')] ?? '#888',
               label: 'data(label)',
               'font-size': 9,
-              color: '#777',
+              color: muted,
               width: 'data(size)',
               height: 'data(size)',
               'text-valign': 'bottom',
@@ -104,10 +114,10 @@ export function GraphView({ onNavigate }: { onNavigate: (slug: string) => void }
             selector: 'edge',
             style: {
               width: 1,
-              'line-color': '#cfcac1',
+              'line-color': line,
               'curve-style': 'bezier',
               'target-arrow-shape': 'triangle',
-              'target-arrow-color': '#cfcac1',
+              'target-arrow-color': line,
               'arrow-scale': 0.6,
             },
           },
@@ -131,7 +141,7 @@ export function GraphView({ onNavigate }: { onNavigate: (slug: string) => void }
       cancelled = true
       instance?.destroy()
     }
-  }, [graph.data, filter, onNavigate])
+  }, [graph.data, filter, onNavigate, mode])
 
   const node = graph.data?.nodes.find((candidate) => candidate.id === selected)
   const orphans = graph.data?.nodes.filter((candidate) => candidate.orphan).length ?? 0

@@ -219,6 +219,42 @@ async def test_upload_lands_in_raw(client: AsyncClient) -> None:
     assert response.json()["source_id"] == "raw/docs/notes.md"
 
 
+async def test_upload_same_name_different_content_never_overwrites(client: AsyncClient) -> None:
+    """A collision must not replace the old source.
+
+    Overwriting would leave every citation anchored to raw/notes.md#L… still
+    "resolving" while quoting different content — the corruption the citation
+    check cannot catch.
+    """
+    await client.post(
+        "/api/sources",
+        files={"file": ("notes.md", b"first document\n", "text/markdown")},
+    )
+    second = await client.post(
+        "/api/sources",
+        files={"file": ("notes.md", b"a different document\n", "text/markdown")},
+    )
+    payload = second.json()
+    assert payload["source_id"].startswith("raw/docs/src-")
+    assert payload["source_id"].endswith(".md")
+    assert payload["note"]
+
+    original = await client.get("/api/raw/raw/docs/notes.md")
+    assert original.json()["text"] == "first document\n"
+
+
+async def test_upload_identical_content_is_idempotent(client: AsyncClient) -> None:
+    body = b"# same\n\nbytes\n"
+    first = await client.post(
+        "/api/sources", files={"file": ("notes.md", body, "text/markdown")}
+    )
+    second = await client.post(
+        "/api/sources", files={"file": ("notes.md", body, "text/markdown")}
+    )
+    assert second.json()["source_id"] == first.json()["source_id"] == "raw/docs/notes.md"
+    assert second.json()["note"]
+
+
 async def test_upload_cannot_escape_raw(client: AsyncClient) -> None:
     response = await client.post(
         "/api/sources",
@@ -455,7 +491,11 @@ async def test_lint_run_and_whitelisted_fix(client: AsyncClient, seeded, db) -> 
     )
     db.rebuild(seeded)
 
-    report = (await client.post("/api/lint/run", json={"semantic": False})).json()
+    started = await client.post("/api/lint/run", json={"semantic": False})
+    assert started.json()["status"] == "running"
+    report = await _wait_for(
+        client, f"/api/lint/{started.json()['run_id']}", lambda p: p["status"] != "running"
+    )
     orphan = [f for f in report["findings"] if f["check"] == "orphan_marker"]
     assert orphan and orphan[0]["auto_fixable"] is True
 

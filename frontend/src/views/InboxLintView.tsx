@@ -10,7 +10,7 @@
 
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
-import { api, LintFinding } from '../api'
+import { api, LintFinding, subscribe } from '../api'
 import { Markdown } from '../components/Markdown'
 
 const KIND_LABELS: Record<string, string> = {
@@ -82,10 +82,24 @@ export function LintView({ onNavigate }: { onNavigate: (slug: string) => void })
   const client = useQueryClient()
   const [semantic, setSemantic] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
+  const [progress, setProgress] = useState<string[]>([])
   const health = useQuery({ queryKey: ['health'], queryFn: api.health })
 
+  // Semantic lint is one agent run per category — minutes on a real base — so
+  // it runs in the server's run registry and streams progress over SSE, the
+  // same way ingest does, instead of holding one blind POST open.
   const run = useMutation({
-    mutationFn: () => api.lint(semantic),
+    mutationFn: async () => {
+      const { run_id } = await api.startLint(semantic)
+      setProgress([])
+      return new Promise<Awaited<ReturnType<typeof api.lintStatus>>>((resolve, reject) => {
+        subscribe(`/api/lint/${run_id}/events`, (name, data) => {
+          const line = describeLintEvent(name, data)
+          if (line) setProgress((current) => [...current, line])
+          if (name === 'finished') api.lintStatus(run_id).then(resolve, reject)
+        })
+      })
+    },
     onSuccess: () => {
       setSelected(new Set())
       client.invalidateQueries({ queryKey: ['health'] })
@@ -141,6 +155,19 @@ export function LintView({ onNavigate }: { onNavigate: (slug: string) => void })
             </button>
           ) : null}
         </div>
+        {run.isPending ? (
+          <div className="query-progress" style={{ marginTop: 8 }}>
+            {progress.slice(-4).map((line, position) => (
+              <div key={position} className="small muted">
+                · {line}
+              </div>
+            ))}
+            <div className="stage active">
+              <span className="dot" />
+              <span className="muted small">{progress[progress.length - 1] ?? '准备中…'}</span>
+            </div>
+          </div>
+        ) : null}
         {run.data ? (
           <p className="small muted" style={{ marginTop: 8 }}>
             {findings.length} 个发现 · ${run.data.cost_usd.toFixed(4)}
@@ -228,6 +255,25 @@ function FindingRow({
       </div>
     </div>
   )
+}
+
+function describeLintEvent(name: string, data: Record<string, any>): string | null {
+  switch (name) {
+    case 'lint:l1:start':
+      return 'L1 结构检查(SQL,零 token)…'
+    case 'lint:l1:done':
+      return `L1 完成:${data.findings} 个发现`
+    case 'lint:l2:start':
+      return `L2 语义检查中(模型:${data.model})…`
+    case 'lint:l2:done':
+      return `L2 完成:${data.findings} 个发现`
+    case 'lint:l2:failed':
+      return 'L2 语义检查失败 —— 结果只含结构检查'
+    case 'finished':
+      return data.error ? `失败:${data.error}` : `检查结束:${data.status}`
+    default:
+      return null
+  }
 }
 
 function HealthPanel({ data }: { data: Awaited<ReturnType<typeof api.health>> }) {

@@ -284,7 +284,7 @@ export const api = {
     data.append('file', file)
     const response = await fetch('/api/sources', { method: 'POST', body: data })
     if (!response.ok) throw new Error(await response.text())
-    return response.json() as Promise<{ source_id: string; bytes: number }>
+    return response.json() as Promise<{ source_id: string; bytes: number; note?: string | null }>
   },
   startIngest: (body: { source: string; is_url?: boolean; force?: boolean }) =>
     post<{ run_id: string }>('/api/ingest', body),
@@ -301,13 +301,19 @@ export const api = {
   archive: (runId: string, slug: string, title: string) =>
     post<{ archived: string }>(`/api/query/${runId}/archive`, { slug, title }),
 
-  lint: (semantic: boolean) =>
-    post<{
+  startLint: (semantic: boolean) => post<{ run_id: string }>('/api/lint/run', { semantic }),
+  lintStatus: (runId: string) =>
+    request<{
+      run_id: string
+      op: string
+      status: string
+      error: string
       findings: LintFinding[]
       health: HealthMetrics
       recompile_queue: string[]
       cost_usd: number
-    }>('/api/lint/run', { semantic }),
+      duration_s?: number
+    }>(`/api/lint/${runId}`),
   fix: (ids: string[], mode = 'auto') =>
     post<{ applied: number; results: { check: string; slug: string; applied: boolean; detail: string }[] }>(
       '/api/lint/fix',
@@ -398,6 +404,7 @@ export function subscribe(
     'reconcile:start', 'reconcile:done',
     'query:start', 'query:tool', 'query:answer_delta', 'query:parsed', 'query:structuring',
     'query:done', 'query:rejected', 'query:failed', 'answer',
+    'lint:l1:start', 'lint:l1:done', 'lint:l2:start', 'lint:l2:done', 'lint:l2:failed',
     'skipped', 'finished', 'end',
   ]
   for (const name of names) {

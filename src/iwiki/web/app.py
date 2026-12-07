@@ -12,7 +12,9 @@ the same time cannot interleave commits (design §5.3).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import shutil
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -208,25 +210,63 @@ def create_app(
         Normalization is deliberately a separate step so the Ingest workbench
         can preview the converted Markdown *before* any model call — the point
         where a human can still fix a bad extraction for free (design §7.3 ①).
+
+        An upload never overwrites a different source under the same name:
+        every citation anchored to ``raw/<name>#L…`` would keep "resolving"
+        while silently quoting different content — the one corruption the
+        mechanical check cannot catch. Identical bytes are a no-op; different
+        bytes land under the content-hash name ``src-<hash>``, the same
+        convention ``_base_name`` uses for unreadable filenames.
         """
         name = Path(file.filename or "upload").name
         try:
             target = _safe_raw_path(config, name)
         except PathViolation as exc:
             raise HTTPException(400, str(exc)) from exc
-        target.parent.mkdir(parents=True, exist_ok=True)
 
-        def write() -> int:
-            with target.open("wb") as handle:
-                shutil.copyfileobj(file.file, handle)
-            return target.stat().st_size
+        from iwiki.normalize.manifest import sha256_file
 
-        # Copy off the event loop: a large upload must not stall every other
-        # connected client's SSE stream while bytes are moving.
-        return {
-            "source_id": relative_to_root(config.root, target),
-            "bytes": await run_in_threadpool(write),
-        }
+        def write() -> dict[str, Any]:
+            # Hash while streaming: one pass, whatever the file size. Stage in
+            # a temp file so a failed upload never leaves a partial source.
+            digest = hashlib.sha256()
+            with tempfile.NamedTemporaryFile(delete=False) as staging:
+                staging_path = Path(staging.name)
+                while chunk := file.file.read(1024 * 1024):
+                    digest.update(chunk)
+                    staging.write(chunk)
+
+            destination = target
+            note: str | None = None
+            if target.exists():
+                if sha256_file(target) == digest.hexdigest():
+                    return {
+                        "source_id": relative_to_root(config.root, target),
+                        "bytes": target.stat().st_size,
+                        "note": "内容与已有素材完全相同，未重复写入。",
+                    }
+                destination = target.with_name(f"src-{digest.hexdigest()[:10]}{target.suffix}")
+                note = (
+                    f"raw/ 中已有同名但内容不同的素材 —— 为保护它的引用锚点，"
+                    f"本次上传保存为 {destination.name}。"
+                )
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.move(staging_path, destination)
+            finally:
+                # After the move the staging path is gone; before it, this is
+                # what keeps a failed upload from littering the temp directory.
+                staging_path.unlink(missing_ok=True)
+
+            return {
+                "source_id": relative_to_root(config.root, destination),
+                "bytes": destination.stat().st_size,
+                "note": note,
+            }
+
+        # Copy and hash off the event loop: a large upload must not stall
+        # every other connected client's SSE stream while bytes are moving.
+        return await run_in_threadpool(write)
 
     @app.post("/api/sources/normalize")
     async def normalize_preview(
@@ -437,24 +477,63 @@ def create_app(
     # ------------------------------------------------------------------ #
 
     @app.post("/api/lint/run")
-    async def run_lint(request: LintRequest) -> dict[str, Any]:
+    async def start_lint(request: LintRequest) -> dict[str, Any]:
+        """Start a lint pass. Returns immediately; follow progress over SSE.
+
+        The semantic pass is one agent run per category — minutes on a real
+        base — so it belongs in the run registry like ingest and query, not in
+        a request the browser has to hold open blind.
+        """
+        run_id = f"lint-{datetime.now(UTC):%Y%m%d-%H%M%S}-{len(registry.list()):03d}"
+        state = registry.create(run_id, "lint")
         pipeline = LintPipeline(config, repo=repo, db=db, run_config=run_config)
-        outcome = await pipeline.run(
-            semantic=request.semantic, categories=request.categories
+
+        async def execute() -> None:
+            try:
+                outcome = await pipeline.run(
+                    semantic=request.semantic,
+                    categories=request.categories,
+                    run_id=run_id,
+                    on_event=state.stream.emit,
+                )
+            except Exception as exc:
+                state.finish(status="failed", error=f"{type(exc).__name__}: {exc}")
+            else:
+                # Whitelisted fixes apply to the last completed pass.
+                app.state.last_lint = outcome
+                state.finish(status=outcome.status, result=outcome)
+
+        state.task = asyncio.create_task(execute())
+        return {"run_id": run_id, "status": "running"}
+
+    @app.get("/api/lint/{run_id}/events")
+    async def lint_events(run_id: str) -> StreamingResponse:
+        state = _require_run(registry, run_id)
+        return StreamingResponse(
+            sse_response(state.stream),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
-        app.state.last_lint = outcome
-        return {
-            "run_id": outcome.run_id,
-            "status": outcome.status,
-            "findings": [
-                {**finding.model_dump(), "id": finding.finding_id}
-                for finding in outcome.findings
-            ],
-            "health": outcome.health.model_dump(),
-            "recompile_queue": outcome.recompile_queue,
-            "cost_usd": outcome.cost_usd,
-            "duration_s": outcome.duration_s,
-        }
+
+    @app.get("/api/lint/{run_id}")
+    async def lint_status(run_id: str) -> dict[str, Any]:
+        state = _require_run(registry, run_id)
+        payload = state.summary()
+        if state.result is not None:
+            outcome = state.result
+            payload.update(
+                {
+                    "findings": [
+                        {**finding.model_dump(), "id": finding.finding_id}
+                        for finding in outcome.findings
+                    ],
+                    "health": outcome.health.model_dump(),
+                    "recompile_queue": outcome.recompile_queue,
+                    "cost_usd": outcome.cost_usd,
+                    "duration_s": outcome.duration_s,
+                }
+            )
+        return payload
 
     @app.post("/api/lint/fix")
     async def fix_lint(request: FixRequest) -> dict[str, Any]:

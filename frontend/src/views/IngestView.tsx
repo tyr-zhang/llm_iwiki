@@ -53,6 +53,9 @@ export function IngestView({ onNavigate }: { onNavigate: (slug: string) => void 
   const upload = useMutation({
     mutationFn: (file: File) => api.upload(file),
     onSuccess: (data) => {
+      // Same-name uploads never overwrite a different source server-side;
+      // the note says where the upload actually landed.
+      if (data.note) pushEvent('upload', data.note, 'warn')
       setSource(data.source_id)
       normalize.mutate(data.source_id)
     },
