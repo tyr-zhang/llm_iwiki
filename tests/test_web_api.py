@@ -566,3 +566,88 @@ async def test_normalize_preview_of_repo_returns_digest_and_indexes_graph(client
     graph = (await client.get("/api/code-graph")).json()
     assert any(node["name"] == "pkg/mod.py" for node in graph["nodes"])
     assert any(node["name"] == "thing" for node in graph["nodes"])
+
+
+async def test_web_ingest_of_repo_via_preview_path(config, seeded, db, tmp_path) -> None:
+    """The workbench flow end to end: preview a repo, then start the ingest
+    with the preview's path. The snapshot path is the origin now — it must
+    register in place, never trip the name-collision refusal."""
+    origin = tmp_path / "webrepo"
+    (origin / "pkg").mkdir(parents=True)
+    (origin / "pkg" / "mod.py").write_text(
+        '"""Web repo."""\n\n\ndef thing() -> int:\n    return 1\n', encoding="utf-8"
+    )
+    (origin / ".git").mkdir()
+
+    plan = {
+        "source_slug": "source/webrepo",
+        "source_title": "webrepo",
+        "source_summary": "一个用于测试的 Python 包。",
+        "entities": [
+            {
+                "slug": "source/webrepo",
+                "type": "source",
+                "action": "create",
+                "rationale": "必建。",
+                "target_sections": [],
+                "evidence": ["raw/code/webrepo/pkg/mod.py#L4-L5"],
+                "title": "webrepo",
+                "merge_from": [],
+            }
+        ],
+        "concepts": [],
+        "syntheses": [],
+        "links": [],
+        "contradictions": [],
+        "needs_human": [],
+    }
+    provider = FakeModelProvider(
+        {
+            "hy4": [
+                text_turn("该仓库定义了 pkg.mod.thing,内容简单。"),
+                json_turn(plan),
+            ]
+        },
+        routes={
+            "这一个页面:`source/webrepo`": [
+                tool_turn(
+                    (
+                        "upsert_page",
+                        {
+                            "slug": "source/webrepo",
+                            "title": "webrepo",
+                            "body": "测试仓库源页,入口是 pkg.mod.thing。\n",
+                            "sources": ["raw/code/webrepo/pkg/mod.py#L4-L5"],
+                            "reason": "测试写入",
+                        },
+                    )
+                ),
+                text_turn("已写入 source/webrepo。"),
+            ]
+        },
+    )
+    app = create_app(config, run_config=fake_run_config(provider), cors=False)
+    app.state.repo = seeded
+    app.state.db = db
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as http:
+        preview = (
+            await http.post("/api/sources/normalize", json={"source": str(origin)})
+        ).json()
+        assert preview["path"] == "raw/code/webrepo"
+
+        started = await http.post("/api/ingest", json={"source": preview["path"]})
+        assert started.status_code == 200, started.text
+        run_id = started.json()["run_id"]
+        payload = await _wait_for(http, f"/api/ingest/{run_id}", lambda p: p["status"] != "running")
+        # auto_merge=False on the web: the run parks on a review branch.
+        assert payload["status"] == "awaiting_review", payload.get("error")
+        assert payload["outcome"]["created"] == ["source/webrepo"]
+
+        merged = (await http.post(f"/api/ingest/{run_id}/merge")).json()
+        assert merged["merged"] is True
+        assert seeded.page_exists("source/webrepo")
+        page = seeded.read_page("source/webrepo")
+        assert page.frontmatter.sources == ["raw/code/webrepo/pkg/mod.py#L4-L5"]
+
+        graph = db.code_graph("raw/code/webrepo")
+        assert any(node["name"] == "thing" for node in graph["nodes"])

@@ -439,10 +439,28 @@ def normalize_repo(
     if not path.is_dir():
         raise ConversionError(f"not a directory: {origin}")
 
+    repo = WikiRepo(config)
+
+    # The web workbench refers to a repository by its PREVIEW path, which is
+    # the snapshot directory itself (raw/code/<name>/). A snapshot is already
+    # in its final home: register it in place — never re-copy it, and never
+    # mistake its path for a different origin fighting over the same name.
+    # Semantics mirror _register_in_place for Markdown sources: raw/ is
+    # human-owned, and copying would shift the line numbers every citation
+    # anchor points at.
+    raw_code_root = (config.layout.raw / "code").resolve()
+    try:
+        under_code = path.relative_to(raw_code_root)
+    except ValueError:
+        under_code = None
+    if under_code is not None and str(under_code) != ".":
+        return _register_snapshot_in_place(
+            raw_code_root / under_code.parts[0], config, repo
+        )
+
     root_rel = snapshot_root_rel(path, name=name)
     snapshot_name = root_rel.rsplit("/", 1)[-1]
     dest = config.layout.raw / "code" / snapshot_name
-    repo = WikiRepo(config)
     existing = repo.read_manifest().get(root_rel)
     origin_hash = _tree_hash(path)
 
@@ -511,6 +529,78 @@ def normalize_repo(
     repo.append_manifest(record.to_dict())
     result = NormalizeResult(
         record=record, markdown_path=snapshot.root_path, cached=False,
+        digest=repo_digest(graph, root_rel),
+    )
+    return result, graph
+
+
+def _register_snapshot_in_place(
+    snapshot_root: Path, config: IwikiConfig, repo: WikiRepo
+) -> tuple[NormalizeResult, CodeGraph]:
+    """Register a snapshot that already lives under ``raw/code/``, without copying.
+
+    The web workbench refers to a repository by its preview path — the
+    snapshot directory itself. Its bytes were written once by
+    ``snapshot_repo`` and its line numbers are citation anchors, so the tree
+    is left byte-for-byte as it is and the manifest record is refreshed only
+    when the tree hash changed (a human edited the snapshot in place —
+    raw/ is theirs to edit; the record must tell the truth about it).
+    """
+    from iwiki.codegraph import BINARY_SUFFIXES, _iter_snapshot_files, extract_codegraph
+    from iwiki.codegraph import _language as language_of
+
+    root_rel = f"raw/code/{snapshot_root.name}"
+    tree_hash = _tree_hash(snapshot_root)
+    existing = repo.read_manifest().get(root_rel)
+    graph = extract_codegraph(snapshot_root, root_rel)
+
+    if existing and existing.get("sha256") == tree_hash:
+        record = SourceRecord.from_dict(existing)
+        return (
+            NormalizeResult(
+                record=record, markdown_path=snapshot_root, cached=True,
+                digest=repo_digest(graph, root_rel),
+            ),
+            graph,
+        )
+
+    files = [p.relative_to(snapshot_root).as_posix() for p in _iter_snapshot_files(snapshot_root)]
+    languages: dict[str, int] = {}
+    total_lines = 0
+    bytes_total = 0
+    for relative in files:
+        file_path = snapshot_root / relative
+        bytes_total += file_path.stat().st_size
+        if file_path.suffix in BINARY_SUFFIXES:
+            continue
+        try:
+            total_lines += len(file_path.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            continue
+        lang = language_of(file_path.suffix)
+        languages[lang] = languages.get(lang, 0) + 1
+
+    langs = ", ".join(f"{lang} {count}" for lang, count in sorted(languages.items()) if lang)
+    record = SourceRecord(
+        path=root_rel,
+        sha256=tree_hash,
+        status="normalized",
+        original_path=(existing or {}).get("original_path"),
+        original_sha256=tree_hash,
+        title=snapshot_root.name,
+        category="code",
+        media_type="code",
+        bytes=bytes_total,
+        lines=total_lines,
+        normalizer="codegraph",
+        notes=[
+            f"{len(files)} files ({langs or 'no recognized languages'})",
+            "registered in place (snapshot already under raw/code/)",
+        ],
+    )
+    repo.append_manifest(record.to_dict())
+    result = NormalizeResult(
+        record=record, markdown_path=snapshot_root, cached=False,
         digest=repo_digest(graph, root_rel),
     )
     return result, graph

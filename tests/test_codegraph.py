@@ -564,3 +564,32 @@ async def test_repo_withdrawal_drafts_sole_pages_and_gates_reingest(config, seed
     outcome = await pipeline.run(str(origin), approval=AutoApproveGate())
     assert outcome.status == "skipped"
     assert any("withdrawn" in note for note in outcome.notes)
+
+
+def test_renormalize_via_snapshot_path_registers_in_place(tmp_path, config):
+    """The workbench flow: preview returns the snapshot path, ingest re-runs
+    normalize_repo with it. The snapshot is the final home — no re-copy, no
+    name-collision refusal."""
+    origin = _make_repo(tmp_path, name="inplace")
+    first, _ = normalize_repo(origin, config)
+    assert first.raw_rel == "raw/code/inplace"
+
+    snapshot = config.root / "raw/code/inplace"
+    again, _ = normalize_repo(snapshot, config)
+    assert again.cached is True
+    assert again.raw_rel == "raw/code/inplace"
+    assert again.record.original_path == str(origin.resolve())
+
+    # A human edits the snapshot in place (raw/ is theirs): the record must
+    # tell the truth about the new bytes, and the origin stays recorded.
+    (snapshot / "pkg" / "extra.py").write_text("x = 1\n", encoding="utf-8")
+    edited, _ = normalize_repo(snapshot, config)
+    assert edited.cached is False
+    assert edited.record.original_path == str(origin.resolve())
+    assert (snapshot / "pkg" / "extra.py").is_file()
+    import json
+
+    manifest_lines = config.layout.manifest.read_text(encoding="utf-8").splitlines()
+    manifest = {r["path"]: r for r in (json.loads(line) for line in manifest_lines if line.strip())}
+    assert manifest["raw/code/inplace"]["notes"][-1] == \
+        "registered in place (snapshot already under raw/code/)"
