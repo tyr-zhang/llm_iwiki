@@ -66,6 +66,9 @@ class RebuildStats:
     contradictions: int = 0
     embedded_chunks: int = 0
     reused_chunks: int = 0
+    code_nodes: int = 0
+    code_edges: int = 0
+    code_roots: int = 0
     errors: list[str] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
@@ -157,6 +160,8 @@ class DerivedDB:
                 "page_aliases",
                 "pages_fts",
                 "contradictions",
+                "code_nodes",
+                "code_edges",
             ):
                 conn.execute(f"DELETE FROM {table}")
 
@@ -175,11 +180,107 @@ class DerivedDB:
             stats.reused_chunks += counts["reused"]
 
         stats.contradictions = self._reindex_contradictions(repo)
+        self.rebuild_codegraph(repo, stats)
         self._prune_orphan_vectors()
         self.set_meta("last_rebuild", datetime.now(UTC).isoformat())
         self.set_meta("schema_version", str(self.config.schema_version))
         self.conn.commit()
         return stats
+
+    # ------------------------------------------------------------------ #
+    # Codegraph — derived from raw/code/ snapshots by deterministic parsing
+    # ------------------------------------------------------------------ #
+
+    def rebuild_codegraph(self, repo: WikiRepo, stats: RebuildStats | None = None) -> None:
+        """Re-extract the graph of every snapshot under ``raw/code/``.
+
+        Snapshots are L1 raw and live in git, so filling the code tables here
+        keeps the derived.db invariant: everything is reconstructible from the
+        repository's own files. A snapshot whose parse fails is recorded as a
+        rebuild error, never a silent gap.
+        """
+        from iwiki.codegraph import extract_codegraph
+
+        code_root = repo.layout.raw / "code"
+        if not code_root.is_dir():
+            return
+        for snapshot in sorted(p for p in code_root.iterdir() if p.is_dir()):
+            root_rel = f"raw/code/{snapshot.name}"
+            graph = extract_codegraph(snapshot, root_rel)
+            self.index_codegraph(root_rel, graph)
+            if stats is not None:
+                stats.code_roots += 1
+                stats.code_nodes += len(graph.nodes)
+                stats.code_edges += len(graph.edges)
+                if graph.truncated:
+                    stats.errors.append(
+                        f"{root_rel}: symbol cap reached; graph is truncated"
+                    )
+
+    def index_codegraph(self, root: str, graph: Any) -> None:
+        """Replace the stored graph of one snapshot root, atomically."""
+        from iwiki.codegraph import CodeGraph  # local import: type only
+
+        if not isinstance(graph, CodeGraph):
+            raise TypeError("graph must be a CodeGraph")
+        conn = self.conn
+        with conn:
+            conn.execute("DELETE FROM code_nodes WHERE root = ?", (root,))
+            conn.execute(
+                "DELETE FROM code_edges WHERE src LIKE ? || '/%' OR dst LIKE ? || '/%'",
+                (root, root),
+            )
+            conn.executemany(
+                "INSERT INTO code_nodes (id, root, kind, name, lang, line, doc) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(node.id, root, node.kind, node.name, node.lang, node.line, node.doc)
+                 for node in graph.nodes],
+            )
+            conn.executemany(
+                "INSERT OR IGNORE INTO code_edges (src, dst, kind) VALUES (?, ?, ?)",
+                [(edge.src, edge.dst, edge.kind) for edge in graph.edges],
+            )
+
+    def code_graph(self, root: str | None = None, *, limit: int = 3000) -> dict[str, list]:
+        """Nodes and edges of one snapshot (or all of them), for the graph view."""
+        conn = self.conn
+        if root:
+            nodes = conn.execute(
+                "SELECT id, root, kind, name, lang, line, doc FROM code_nodes "
+                "WHERE root = ? ORDER BY kind, id LIMIT ?",
+                (root, limit),
+            ).fetchall()
+            ids = {row["id"] for row in nodes}
+            edges = [
+                row
+                for row in conn.execute(
+                    "SELECT src, dst, kind FROM code_edges WHERE src LIKE ? || '/%' "
+                    "OR dst LIKE ? || '/%' LIMIT ?",
+                    (root, root, limit),
+                ).fetchall()
+                if row["src"] in ids and row["dst"] in ids
+            ]
+        else:
+            nodes = conn.execute(
+                "SELECT id, root, kind, name, lang, line, doc FROM code_nodes "
+                "ORDER BY kind, id LIMIT ?",
+                (limit,),
+            ).fetchall()
+            edges = conn.execute(
+                "SELECT src, dst, kind FROM code_edges LIMIT ?", (limit,)
+            ).fetchall()
+        return {"nodes": [dict(row) for row in nodes], "edges": [dict(row) for row in edges]}
+
+    def code_symbol(self, name: str, *, limit: int = 20) -> list[dict]:
+        """Look code symbols up by (qualified or bare) name — the future
+        navigation tool for the librarian reads this."""
+        rows = self.conn.execute(
+            "SELECT id, root, kind, name, lang, line, doc FROM code_nodes "
+            "WHERE kind != 'file' AND (name = ? OR name LIKE ? || '.%' OR name LIKE '%.' || ?) "
+            "ORDER BY name LIMIT ?",
+            (name, name, name, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     def index_page(self, repo: WikiRepo, page: Page, *, embed: bool = True) -> None:
         """Incrementally (re)index one page after a write."""

@@ -139,6 +139,33 @@ CREATE TABLE IF NOT EXISTS health_snapshots (
     stale_rate          REAL NOT NULL
 );
 
+-- The codegraph of every snapshot under raw/code/ (design §2: code snapshots
+-- are L1 raw). Filled by deterministic parsing only — never a model — and
+-- rebuilt with everything else, so the derived.db invariant holds. Symbol ids
+-- are `<file>#<qualified name>`, doubling as the citation target of their
+-- definition line.
+CREATE TABLE IF NOT EXISTS code_nodes (
+    id   TEXT PRIMARY KEY,
+    root TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    lang TEXT NOT NULL DEFAULT '',
+    line INTEGER,
+    doc  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS code_nodes_root_idx ON code_nodes(root);
+CREATE INDEX IF NOT EXISTS code_nodes_kind_idx ON code_nodes(kind);
+
+CREATE TABLE IF NOT EXISTS code_edges (
+    src  TEXT NOT NULL,
+    dst  TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'imports',
+    PRIMARY KEY (src, dst, kind)
+);
+
+CREATE INDEX IF NOT EXISTS code_edges_dst_idx ON code_edges(dst);
+
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
