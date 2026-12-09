@@ -428,3 +428,74 @@ async def test_ingest_unchanged_repo_is_skipped(config, seeded, db, tmp_path):
     second = await empty.run(str(origin), approval=AutoApproveGate())
     assert second.status == "skipped"
     assert any("source unchanged since last ingest" in note for note in second.notes)
+
+
+# --------------------------------------------------------------------------- #
+# Query wiring: the librarian navigates the codegraph
+# --------------------------------------------------------------------------- #
+
+REPO_QUERY_NOTES = """## 答案
+
+Engine 是 fixture 包的核心执行器,由 pkg/core.py 定义,entry.py 引用它。
+
+## 引用
+
+- page: source/qrepo
+  raw_anchor: raw/code/qrepo/pkg/core.py#L9-L13
+  quote: class Engine:
+
+## 置信度
+
+high
+
+## 缺口
+
+(无)
+
+## 值得归档
+
+no
+"""
+
+
+async def test_query_navigates_codegraph_and_cites_code(config, seeded, db, tmp_path):
+    origin = _make_repo(tmp_path, name="qrepo")
+    snapshot_repo(origin, seeded.layout.raw / "code")
+    write_page(
+        seeded,
+        "source/qrepo",
+        title="qrepo",
+        body="测试仓库的源页。\n",
+        sources=["raw/code/qrepo/pkg/core.py#L9-L13"],
+    )
+    db.rebuild(seeded)
+
+    provider = FakeModelProvider(
+        {
+            "hy4": [
+                tool_turn(("code_graph", {"target": "Engine"})),
+                text_turn(REPO_QUERY_NOTES),
+            ]
+        }
+    )
+    from iwiki.pipelines.query import QueryPipeline
+
+    pipeline = QueryPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+    outcome = await pipeline.run("Engine 是做什么的?")
+
+    assert outcome.ok, outcome.error
+    assert outcome.answer.citations[0].page == "source/qrepo"
+    assert outcome.answer.citations[0].raw_anchor == "raw/code/qrepo/pkg/core.py#L9-L13"
+
+    # The librarian was offered the tool; the scripted call executed the real
+    # one against the rebuilt graph (a raise would have failed the run).
+    assert "code_graph" in provider.model("hy4").all_offered_tools()
+
+    # db-level checks of what the tool reads.
+    hits = db.code_symbol("Engine")
+    assert hits and hits[0]["kind"] == "class"
+    neighbors = db.code_neighbors("raw/code/qrepo/pkg/core.py")
+    kinds = {(n["src"], n["dst"], n["kind"]) for n in neighbors}
+    assert any(kind == "imports" for _, _, kind in kinds)
+    children = db.code_children("raw/code/qrepo/pkg/core.py")
+    assert {child["name"] for child in children} >= {"Engine", "Engine.start", "run"}

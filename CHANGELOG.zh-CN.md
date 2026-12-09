@@ -9,7 +9,10 @@
 
 ### 新增
 
-- 侧栏搜索框与搜索视图：`/api/search`（SQLite FTS，零 token，馆员兜底用的是同一个索引）此前在阅读界面没有入口，现在补上。短查询与后端一样走 LIKE 回退。
+- **代码仓库成为一种源类型,并带 codegraph。** `iwiki ingest <仓库目录>` 把 git 仓库(或含被识别代码文件的目录)逐字节快照进 `raw/code/<名称>/` —— 一个仓库一条 manifest 记录 —— 并抽取确定性 codegraph(绝不经模型):文件、Python 符号(限定名 + 定义行号)、且只有两种边:`defines` 与仓库内 `imports`。跨文件调用图与动态导入是伪装成精确数据的启发式,因此不抽取。分析师读的是 codegraph 摘要而非文件文本,并被要求引用前先 `read_raw` 读真实文件;注入筛查筛查的正是摘要(docstring 与注释正是代码投毒的落点)。引用沿用既有 `文件#L12-L40` 锚点,溯源校验零改动。
+- 馆员新工具 `code_graph(target)`:按符号名或文件路径导航快照 —— 定义了什么、import 谁、被谁 import。图只是数据地图;取证仍然走 `read_raw`。
+- 图谱视图新增「代码图」模式(走 `/api/code-graph`):文件按语言着色、符号按类型着色,`defines` 边画得比数据流边更轻。
+- 侧栏搜索框与搜索视图:`/api/search`（SQLite FTS，零 token，馆员兜底用的是同一个索引）此前在阅读界面没有入口，现在补上。短查询与后端一样走 LIKE 回退。
 - 上传与既有素材同名时不再静默覆盖。同名同字节是空操作；同名不同字节会落到内容哈希名 `src-<hash>`（不可读文件名早已使用同一约定），并在工作台提示原因 —— 覆盖会让所有锚定旧文件的引用照常「可定位」却引到不同内容，这是机械校验唯一抓不住的损坏。
 - macOS/Linux 一键安装脚本（`scripts/install.sh`，可双击的 `scripts/install.command`）与 Windows 一键安装脚本（`scripts/install.ps1`，可双击的 `scripts/install.cmd`）：自动补装 uv、用 uv 装好托管的 Python 3.13、带 `web` 与 `normalize` extra 安装 `iwiki`、有 Node.js 时构建前端、最后跑 `iwiki --help` 自检。可重复执行，绝不代存凭据或自动创建知识库。
 - Web 设置页（`/api/settings` 的读写端点 + 前端「设置」视图）：模型分层、推理档、单价、读取限制在保存后对下一次运行即时生效并写回 `iwiki.toml`；凭据（API Key / Base URL）从界面存入系统钥匙串，值只写不读。未知配置键返回 422 而不是被静默忽略。`models.api` 或凭据变更会在无任务运行时即时重配客户端，否则提示需要重启。

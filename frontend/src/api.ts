@@ -219,6 +219,22 @@ export interface GraphEdge {
   kind: string
 }
 
+export interface CodeGraphNode {
+  id: string
+  root: string
+  kind: string
+  name: string
+  lang: string
+  line: number | null
+  doc: string
+}
+
+export interface CodeGraphEdge {
+  src: string
+  dst: string
+  kind: string
+}
+
 export interface InboxItem {
   name: string
   kind: string
@@ -321,6 +337,8 @@ export const api = {
     ),
 
   graph: () => request<{ nodes: GraphNode[]; edges: GraphEdge[] }>('/api/graph'),
+  codeGraph: () =>
+    request<{ nodes: CodeGraphNode[]; edges: CodeGraphEdge[] }>('/api/code-graph'),
   inbox: () => request<{ items: InboxItem[]; contradictions: any[] }>('/api/inbox'),
   resolveInbox: (name: string) =>
     request<{ resolved: string }>(`/api/inbox/${name}`, { method: 'DELETE' }),

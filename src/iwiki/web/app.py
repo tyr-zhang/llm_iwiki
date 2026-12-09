@@ -753,6 +753,16 @@ def create_app(
         data = db.graph(limit=limit)
         return {"nodes": data.nodes, "edges": data.edges}
 
+    @app.get("/api/code-graph")
+    async def code_graph(limit: int = 3000) -> dict[str, Any]:
+        """The codegraphs of every raw/code/ snapshot, for the graph view's code mode.
+
+        Deterministic derived data (never a model): files, Python symbols, and
+        exact defines/imports edges. A snapshot with no parseable code shows up
+        as its file nodes only.
+        """
+        return db.code_graph(limit=limit)
+
     @app.get("/api/inbox")
     async def inbox() -> dict[str, Any]:
         """Everything waiting on a human decision (design §7.3 ③)."""

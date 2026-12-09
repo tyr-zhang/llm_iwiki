@@ -109,6 +109,11 @@ cd ~/my-wiki
 cp ~/Downloads/paper.pdf raw/docs/
 iwiki ingest raw/docs/paper.pdf
 
+#    ...or compile a whole code repository: it is snapshotted byte-for-byte
+#    into raw/code/<name>/, its dependency graph is extracted (deterministic,
+#    no model), and pages cite code with the same line anchors.
+iwiki ingest ~/projects/my-service
+
 # 5. Ask, audit, serve
 iwiki query "What is the main claim of this paper?"
 iwiki lint --structural-only    # free, no model calls
@@ -143,7 +148,7 @@ skips files that are still downloading (`.part`, `.crdownload`, `~$…`).
 | Command | Purpose |
 |---|---|
 | `iwiki init <dir>` | Create a knowledge base with its three layers and a first commit |
-| `iwiki ingest <file\|dir\|url>` | Compile sources. `--dry-run` previews the plan and writes nothing. `--yes` skips the prompt. |
+| `iwiki ingest <file\|dir\|url>` | Compile sources. A git repo (or a directory with code files) becomes one snapshot plus its codegraph. `--dry-run` previews the plan and writes nothing. `--yes` skips the prompt. |
 | `iwiki query "<question>"` | Answer with citations and gaps. `--archive synthesis/<name>` writes an answer back, after you confirm. |
 | `iwiki lint` | Health check. `--structural-only` is free. `--fix` applies whitelisted fixes. |
 | `iwiki health` | The health metrics: citation coverage, orphan rate, link density, open contradictions |
@@ -263,8 +268,9 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first ([中�
   considers is still limited to title and keyword matches.
 - **Single writer.** One process holds the repository lock at a time. There is
   no multi-user authentication; the token is a single shared secret.
-- **Source connectors are not implemented.** Ingest takes files, directories,
-  and web pages. IM, issue-tracker, and code-repository connectors are planned.
+- **Source connectors are partial.** Ingest takes files, directories, web
+  pages, and local code repositories (snapshotted with a deterministic
+  codegraph). Connectors to git hosting, issue trackers, and IM are planned.
 - **Export and charts are not implemented.** Answers can be archived as
   Markdown synthesis pages only.
 - **Model-dependent quality.** Citations are verified mechanically, but the

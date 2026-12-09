@@ -562,3 +562,7 @@ async def test_normalize_preview_of_repo_returns_digest_and_indexes_graph(client
     # Re-preview of the unchanged repo is cached, not re-snapshotted.
     again = await client.post("/api/sources/normalize", json={"source": str(origin)})
     assert again.json()["cached"] is True
+
+    graph = (await client.get("/api/code-graph")).json()
+    assert any(node["name"] == "pkg/mod.py" for node in graph["nodes"])
+    assert any(node["name"] == "thing" for node in graph["nodes"])

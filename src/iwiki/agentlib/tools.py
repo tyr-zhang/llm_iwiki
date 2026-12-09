@@ -37,6 +37,7 @@ __all__ = [
     "QUERY_TOOLS",
     "READ_TOOLS",
     "ScopeViolation",
+    "code_graph",
     "flag_contradiction",
     "grep_wiki",
     "list_pages",
@@ -123,6 +124,78 @@ async def read_raw(
         f"{text}{truncated}\n"
         f"</untrusted_source>"
     )
+
+
+@function_tool
+async def code_graph(wrapper: RunContextWrapper[WikiContext], target: str) -> str:
+    """Navigate a code repository's dependency graph (snapshots under raw/code/).
+
+    Locates files and symbols and shows the exact edges between them: what a
+    module defines, what it imports, who imports it. It is a map — read the
+    real file with ``read_raw`` before citing anything.
+
+    Args:
+        target: A symbol name (``Engine``), a file path or its tail
+            (``pkg/core.py``), or a snapshot root (``raw/code/iwiki``) to see
+            the whole snapshot's shape.
+    """
+    context = wrapper.context
+    db = context.db
+    exact = target if target.startswith("raw/") else None
+    node = db.code_node(exact) if exact else None
+
+    if node is None and target.startswith("raw/"):
+        return f"ERROR: no code node {target}. Snapshots live under raw/code/<name>/."
+
+    if node is None:
+        hits = db.code_file(target)
+        if not hits:
+            symbols = db.code_symbol(target)
+            if not symbols:
+                roots = sorted({
+                    row["root"]
+                    for row in db.conn.execute(
+                        "SELECT DISTINCT root FROM code_nodes LIMIT 50"
+                    ).fetchall()
+                })
+                if not roots:
+                    return "(知识库还没有代码快照 —— ingest 一个仓库后这里才有图)"
+                return (
+                    f"没有命中 {target!r}。已有的代码快照:{', '.join(roots)} —— "
+                    "用文件路径(如 pkg/core.py)或符号名再查。"
+                )
+            lines = [f"{len(symbols)} 个符号命中 {target!r}:"]
+            for symbol in symbols:
+                lines.append(
+                    f"- {symbol['kind']} {symbol['name']} @ {symbol['id']}"
+                    + (f" L{symbol['line']}" if symbol["line"] else "")
+                )
+            return "\n".join(lines)
+        if len(hits) > 1:
+            lines = [f"{len(hits)} 个文件命中 {target!r}:"]
+            lines.extend(f"- {hit['id']}" for hit in hits)
+            return "\n".join(lines)
+        node = hits[0]
+
+    lines = [f"{node['kind']} {node['id']}" + (f" (L{node['line']})" if node["line"] else "")]
+    if node["doc"]:
+        lines.append(f"  {node['doc']}")
+    if node["kind"] == "file":
+        children = db.code_children(node["id"])
+        if children:
+            lines.append("定义的符号:")
+            for child in children:
+                doc = f" —— {child['doc']}" if child["doc"] else ""
+                lines.append(f"  - {child['kind']} {child['name']} L{child['line']}{doc}")
+    neighbors = db.code_neighbors(node["id"])
+    if neighbors:
+        lines.append("图上的边:")
+        for edge in neighbors:
+            direction = "→" if edge["src"] == node["id"] else "←"
+            other = edge["dst"] if edge["src"] == node["id"] else edge["src"]
+            lines.append(f"  - {edge['kind']} {direction} {other}")
+    lines.append("(边只是地图;引用前用 read_raw 读文件本体)")
+    return "\n".join(lines)
 
 
 @function_tool
@@ -611,7 +684,7 @@ READ_TOOLS = [read_raw, read_index, read_page, list_pages, search_wiki, grep_wik
 #: available the model spent ten calls hunting the schema directory for an
 #: output-format file that does not exist before exhausting its token budget.
 #: A tool that only invites a wasteful search is worse than no tool.
-ANALYST_TOOLS = READ_TOOLS
+ANALYST_TOOLS = [*READ_TOOLS, code_graph]
 
 #: ``read_schema`` is absent here too: the pipeline inlines the page type's
 #: template into the editor's task, so the only reason to open the schema
@@ -626,6 +699,6 @@ EDIT_TOOLS = [
     flag_contradiction,
 ]
 
-QUERY_TOOLS = [read_index, read_page, search_wiki, grep_wiki, list_pages, read_raw]
+QUERY_TOOLS = [read_index, read_page, search_wiki, grep_wiki, list_pages, read_raw, code_graph]
 
 LINT_TOOLS = [read_index, read_page, list_pages, search_wiki, grep_wiki, read_raw]

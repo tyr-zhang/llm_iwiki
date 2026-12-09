@@ -282,6 +282,41 @@ class DerivedDB:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def code_node(self, node_id: str) -> dict | None:
+        """One code node by exact id (file path or `<file>#<symbol>`)."""
+        row = self.conn.execute(
+            "SELECT id, root, kind, name, lang, line, doc FROM code_nodes WHERE id = ?",
+            (node_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def code_file(self, fragment: str, *, limit: int = 10) -> list[dict]:
+        """File nodes whose path ends with (or contains) *fragment*."""
+        rows = self.conn.execute(
+            "SELECT id, root, kind, name, lang, line, doc FROM code_nodes "
+            "WHERE kind = 'file' AND (name LIKE ? OR name LIKE '%' || ?) "
+            "ORDER BY name LIMIT ?",
+            (fragment, fragment, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def code_neighbors(self, node_id: str, *, limit: int = 40) -> list[dict]:
+        """Edges touching one node, both directions, edge kind included."""
+        rows = self.conn.execute(
+            "SELECT src, dst, kind FROM code_edges WHERE src = ? OR dst = ? LIMIT ?",
+            (node_id, node_id, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def code_children(self, file_id: str, *, limit: int = 60) -> list[dict]:
+        """The symbols a file defines, in line order."""
+        rows = self.conn.execute(
+            "SELECT id, kind, name, lang, line, doc FROM code_nodes "
+            "WHERE id LIKE ? || '#%' ORDER BY line LIMIT ?",
+            (file_id, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     def index_page(self, repo: WikiRepo, page: Page, *, embed: bool = True) -> None:
         """Incrementally (re)index one page after a write."""
         self._index_page(repo, page, embed=embed, known_hashes=self._chunk_hashes(page.slug))
