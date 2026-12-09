@@ -282,7 +282,13 @@ def ingest(
 
 
 def _expand_sources(sources: list[str], config: IwikiConfig) -> list[tuple[str, bool]]:
-    """Resolve arguments into ``(target, is_url)`` pairs, expanding directories."""
+    """Resolve arguments into ``(target, is_url)`` pairs, expanding directories.
+
+    A directory is a *repository* when it holds a ``.git`` entry — it stays
+    one ingest target and becomes a single snapshot (design §2 P3). Any other
+    directory keeps the old behavior: expand to the supported files inside,
+    because a folder of PDFs is many sources, not one.
+    """
     from iwiki.normalize import SUPPORTED_SUFFIXES
 
     targets: list[tuple[str, bool]] = []
@@ -294,6 +300,9 @@ def _expand_sources(sources: list[str], config: IwikiConfig) -> list[tuple[str, 
         if not path.exists() and not path.is_absolute():
             path = config.root / entry
         if path.is_dir():
+            if (path / ".git").exists():
+                targets.append((str(path), False))
+                continue
             for found in sorted(path.rglob("*")):
                 if (
                     found.is_file()

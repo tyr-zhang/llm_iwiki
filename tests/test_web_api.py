@@ -537,3 +537,28 @@ async def test_trace_is_replayable(client: AsyncClient) -> None:
 
     runs = (await client.get("/api/runs")).json()
     assert runs["recorded"], "the run must be recorded for the cost panel"
+
+
+async def test_normalize_preview_of_repo_returns_digest_and_indexes_graph(client, tmp_path) -> None:
+    """A repository previews as the codegraph digest; the graph lands in the db."""
+    origin = tmp_path / "webrepo"
+    (origin / "pkg").mkdir(parents=True)
+    (origin / "pkg" / "mod.py").write_text(
+        '"""Web repo fixture."""\n\n\ndef thing() -> int:\n    return 1\n',
+        encoding="utf-8",
+    )
+    (origin / ".git").mkdir()
+
+    response = await client.post("/api/sources/normalize", json={"source": str(origin)})
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["path"] == "raw/code/webrepo"
+    assert payload["normalizer"] == "codegraph"
+    assert "`thing`:function(L4)" in payload["markdown"]
+
+    graph = client._transport.app.state.db.code_graph("raw/code/webrepo")
+    assert any(node["name"] == "pkg/mod.py" for node in graph["nodes"])
+
+    # Re-preview of the unchanged repo is cached, not re-snapshotted.
+    again = await client.post("/api/sources/normalize", json={"source": str(origin)})
+    assert again.json()["cached"] is True

@@ -13,12 +13,17 @@ stored alongside it.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from iwiki.config import IwikiConfig
+
+if TYPE_CHECKING:
+    from iwiki.codegraph import CodeGraph
 from iwiki.normalize.converters import (
     ConversionError,
     Converted,
@@ -41,6 +46,8 @@ __all__ = [
     "MissingBackend",
     "NormalizeResult",
     "category_for",
+    "locate_repo",
+    "normalize_repo",
     "normalize_source",
     "normalize_url",
 ]
@@ -67,9 +74,15 @@ class NormalizeResult:
 
     record: SourceRecord
     markdown_path: Path
-    """Absolute path of the normalized Markdown — what anchors point at."""
+    """Absolute path of the normalized Markdown — what anchors point at.
+
+    For a code-repository snapshot this is the snapshot *directory*; the text
+    a model reads is ``digest`` and citations point at files inside it."""
     cached: bool = False
     """True when the content hash matched and no conversion ran (design §8)."""
+    digest: str | None = None
+    """Code repositories only: the deterministic codegraph digest the analyst
+    reads in place of a file body. None for every other source kind."""
     notes: list[str] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
@@ -353,6 +366,211 @@ def normalize_url(
     )
     repo.append_manifest(record.to_dict())
     return NormalizeResult(record=record, markdown_path=raw_dir / f"{base}.md", cached=False)
+
+
+def locate_repo(source: Path | str, config: IwikiConfig) -> Path | None:
+    """The resolved path when *source* names a code-repository directory, else None.
+
+    Two deterministic markers qualify a directory as a repository: a ``.git``
+    entry, or at least one recognized code file. A folder of PDFs (docs to
+    expand per-file) matches neither, so the caller falls through to the
+    per-file normalizer. A mixed folder counts as a repo — the snapshot
+    keeps every byte, and a stray ``.py`` beside PDFs is more likely intent
+    than accident.
+    """
+    from iwiki.codegraph import CODE_SUFFIXES
+
+    candidate = Path(source).expanduser()
+    if not candidate.is_absolute():
+        candidate = config.root / candidate
+    if not candidate.is_dir():
+        return None
+    if (candidate / ".git").exists():
+        return candidate
+    for found in candidate.rglob("*"):
+        if found.is_file() and found.suffix.lower() in CODE_SUFFIXES:
+            return candidate
+    return None
+
+
+def normalize_repo(
+    origin: Path | str,
+    config: IwikiConfig,
+    *,
+    force: bool = False,
+    name: str | None = None,
+) -> tuple[NormalizeResult, CodeGraph]:
+    """Snapshot a code repository into ``raw/code/<name>/`` and graph it.
+
+    Returns the manifest record (one per repository — a hundred-file repo is
+    one source, not a hundred) together with the extracted codegraph, so the
+    caller can index the graph and render the digest without re-parsing.
+
+    Cache and replacement semantics, mirroring ``normalize_source``:
+
+    * unchanged repository at the recorded origin → cached, zero-cost, the
+      graph is re-extracted from the existing snapshot (cheap, deterministic);
+    * changed repository at the recorded origin → the snapshot is replaced,
+      exactly like a changed PDF is re-converted;
+    * a *different* origin under an existing snapshot name → refused unless
+      ``force``, so pointing ingest at another repo can never silently mix
+      with the old snapshot's citation anchors.
+    """
+    from iwiki.codegraph import BINARY_SUFFIXES, extract_codegraph, snapshot_repo
+    from iwiki.codegraph import _language as language_of
+
+    path = Path(origin).expanduser().resolve()
+    if not path.is_dir():
+        raise ConversionError(f"not a directory: {origin}")
+
+    readable = slugify(name or path.name, fallback="")
+    snapshot_name = readable or f"repo-{hashlib.sha256(str(path).encode()).hexdigest()[:8]}"
+    root_rel = f"raw/code/{snapshot_name}"
+    dest = config.layout.raw / "code" / snapshot_name
+    repo = WikiRepo(config)
+    existing = repo.read_manifest().get(root_rel)
+    origin_hash = _tree_hash(path)
+
+    same_origin = bool(existing) and existing.get("original_path") == str(path)
+    if dest.exists() and not (same_origin or force):
+        raise FileExistsError(
+            f"snapshot {root_rel} already exists for a different origin; "
+            "pass force=True (or --force) to replace it"
+        )
+    if (
+        dest.exists()
+        and same_origin
+        and existing.get("original_sha256") == origin_hash
+        and not force
+    ):
+        graph = extract_codegraph(dest, root_rel)
+        record = SourceRecord.from_dict(existing)
+        return (
+            NormalizeResult(
+                record=record, markdown_path=dest, cached=True,
+                digest=repo_digest(graph, root_rel),
+            ),
+            graph,
+        )
+
+    snapshot = snapshot_repo(path, config.layout.raw / "code", name=name, force=True)
+    root_rel = snapshot.root_rel
+    graph = extract_codegraph(snapshot.root_path, root_rel)
+
+    languages: dict[str, int] = {}
+    total_lines = 0
+    for relative in snapshot.files:
+        file_path = snapshot.root_path / relative
+        if file_path.suffix in BINARY_SUFFIXES:
+            continue
+        try:
+            total_lines += len(file_path.read_text(encoding="utf-8", errors="replace").splitlines())
+        except OSError:
+            continue
+        lang = language_of(file_path.suffix)
+        languages[lang] = languages.get(lang, 0) + 1
+
+    langs = ", ".join(f"{lang} {count}" for lang, count in sorted(languages.items()) if lang)
+    record = SourceRecord(
+        path=root_rel,
+        sha256=origin_hash,
+        status="normalized",
+        original_path=str(path),
+        original_sha256=origin_hash,
+        title=snapshot_name,
+        category="code",
+        media_type="code",
+        bytes=snapshot.bytes_total,
+        lines=total_lines,
+        normalizer="codegraph",
+        notes=[
+            f"{len(snapshot.files)} files ({langs or 'no recognized languages'})",
+            *(
+                [f"{len(graph.nodes) - len(snapshot.files)} symbols extracted"]
+                if len(graph.nodes) > len(snapshot.files)
+                else []
+            ),
+            *(["symbol cap reached; graph truncated"] if graph.truncated else []),
+        ],
+    )
+    repo.append_manifest(record.to_dict())
+    result = NormalizeResult(
+        record=record, markdown_path=snapshot.root_path, cached=False,
+        digest=repo_digest(graph, root_rel),
+    )
+    return result, graph
+
+
+def _tree_hash(origin: Path) -> str:
+    """One hash over a repository tree: path and bytes of every snapshot file.
+
+    Same role as a file's sha256 in :func:`normalize_source`, but over a
+    tree — any changed, added, or removed file invalidates the cache, while
+    an untouched repository re-ingests at zero cost.
+    """
+    from iwiki.codegraph import _iter_snapshot_files
+
+    digest = hashlib.sha256()
+    for file_path in _iter_snapshot_files(origin):
+        relative = file_path.relative_to(origin).as_posix()
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(file_path.read_bytes())
+    return digest.hexdigest()
+
+
+def repo_digest(graph: CodeGraph, root_rel: str, *, max_chars: int = 48_000) -> str:
+    """Render the deterministic digest a model reads in place of repo text.
+
+    Per file: line count, first docstring line, and its symbols with their
+    definition lines; then the resolved import edges. This is the codegraph
+    in prose form — the analyst reads it inline and pulls whole files with
+    ``read_raw`` where the plan needs detail. Soft-capped at ``max_chars``
+    (the inline-source budget) by trimming symbol lists, never by hiding the
+    truncation.
+    """
+    files = [node for node in graph.nodes if node.kind == "file"]
+    symbols: dict[str, list] = {}
+    for node in graph.nodes:
+        if node.kind != "file":
+            symbols.setdefault(node.id.rsplit("#", 1)[0], []).append(node)
+
+    imports = [
+        edge for edge in graph.edges if edge.kind == "imports" and edge.src.startswith(root_rel)
+    ]
+    imports.sort(key=lambda edge: (edge.src, edge.dst))
+
+    lines = [
+        f"# 代码仓库快照:{root_rel}",
+        "",
+        f"文件 {len(files)} 个;符号 {len(graph.nodes) - len(files)} 个;"
+        f"仓库内 import 边 {len(imports)} 条。",
+        "引用锚点格式:`<文件相对路径>#L<起>-L<止>`(相对本快照根,行号即文件真实行号)。",
+        "下面的符号表是导航地图;写 evidence 前用 `read_raw` 读对应文件核对真实代码。",
+        "",
+    ]
+    for node in files:
+        relative = node.name
+        entries = symbols.get(node.id, [])
+        doc = f" —— {node.doc}" if node.doc else ""
+        lines.append(f"## {relative}{doc}")
+        for symbol in entries[:12]:
+            symbol_doc = f" —— {symbol.doc}" if symbol.doc else ""
+            lines.append(f"- `{symbol.name}`:{symbol.kind}(L{symbol.line}){symbol_doc}")
+        if len(entries) > 12:
+            lines.append(f"- …还有 {len(entries) - 12} 个符号,见文件本体")
+        lines.append("")
+    if imports:
+        lines.append("## 仓库内依赖(import 边)")
+        for edge in imports:
+            src = edge.src.removeprefix(f"{root_rel}/")
+            dst = edge.dst.removeprefix(f"{root_rel}/")
+            lines.append(f"- `{src}` → `{dst}`")
+        lines.append("")
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n\n…(摘要超长被截断;完整符号信息请用 read_raw 逐文件读取)"
+    return text
 
 
 def _with_provenance_header(

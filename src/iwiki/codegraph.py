@@ -46,6 +46,16 @@ IGNORED_DIRS = frozenset(
     }
 )
 
+#: Extensions that mark a directory as a code repository when ``locate_repo``
+#: checks whether an ingest target should be snapshotted whole. Deliberately
+#: narrower than the parse languages below: it decides *intent*, not ability.
+CODE_SUFFIXES = frozenset(
+    {
+        ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs",
+        ".java", ".c", ".h", ".cpp", ".rb", ".swift", ".kt",
+    }
+)
+
 #: Extensions treated as binary — copied into the snapshot, but never parsed
 #: for symbols and never offered to the model as text.
 BINARY_SUFFIXES = frozenset(

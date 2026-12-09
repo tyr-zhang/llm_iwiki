@@ -274,17 +274,37 @@ def create_app(
         is_url: Annotated[bool, Body(embed=True)] = False,
     ) -> dict[str, Any]:
         """Convert a source and return the Markdown for review. No LLM involved."""
-        from iwiki.normalize import ConversionError, normalize_source, normalize_url
+        from iwiki.normalize import (
+    ConversionError,
+    locate_repo,
+    normalize_repo,
+    normalize_source,
+    normalize_url,
+)
 
-        normalize = normalize_url if is_url else normalize_source
         try:
-            # PDF/HTML extraction is seconds of synchronous CPU — pymupdf4llm
-            # reads the whole document. Off the event loop, or every SSE
-            # stream the server holds stalls until the conversion finishes.
-            result = await run_in_threadpool(normalize, source, config)
+            if not is_url and (repo_path := locate_repo(source, config)) is not None:
+                # Snapshot + AST parse are seconds of synchronous work — off
+                # the event loop, or every SSE stream the server holds stalls
+                # until the graph is built. The sqlite write stays on the
+                # calling thread.
+                result, graph = await run_in_threadpool(normalize_repo, repo_path, config)
+                db.index_codegraph(result.raw_rel, graph)
+            elif is_url:
+                # PDF/HTML extraction is seconds of synchronous CPU —
+                # pymupdf4llm reads the whole document. Same reasoning.
+                result = await run_in_threadpool(normalize_url, source, config)
+            else:
+                result = await run_in_threadpool(normalize_source, source, config)
         except ConversionError as exc:
             raise HTTPException(400, str(exc)) from exc
-        text = result.markdown_path.read_text(encoding="utf-8")
+        except FileExistsError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        text = (
+            result.digest
+            if result.digest is not None
+            else result.markdown_path.read_text(encoding="utf-8")
+        )
         return {
             "path": result.raw_rel,
             "title": result.record.title,

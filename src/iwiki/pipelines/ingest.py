@@ -46,7 +46,13 @@ from iwiki.db.index import DerivedDB
 from iwiki.indexmd import rebuild_index
 from iwiki.markdown import MarkdownError, parse_source_ref, split_sections
 from iwiki.models import IngestPlan, ProposedLink, ProposedPage, RunRecord
-from iwiki.normalize import NormalizeResult, normalize_source, normalize_url
+from iwiki.normalize import (
+    NormalizeResult,
+    locate_repo,
+    normalize_repo,
+    normalize_source,
+    normalize_url,
+)
 from iwiki.normalize.manifest import SourceRecord
 from iwiki.paths import PathViolation, relative_to_root
 from iwiki.pipelines.plan_parser import parse_research_record
@@ -244,6 +250,15 @@ class IngestPipeline:
         emit("normalize:start", {"source": str(source)})
         if is_url:
             normalized = normalize_url(str(source), self.config, category=category or "clips")
+        elif (repo_path := locate_repo(source, self.config)) is not None:
+            # A code repository: one snapshot, one manifest record, one graph.
+            # Snapshot + parse run in a thread: from the web app this stage
+            # sits on the shared event loop, and a big repo would stall every
+            # SSE stream while files copy.
+            normalized, graph = await asyncio.to_thread(
+                normalize_repo, repo_path, self.config, force=force
+            )
+            self.db.index_codegraph(normalized.raw_rel, graph)
         else:
             normalized = normalize_source(source, self.config, category=category, force=force)
 
@@ -273,7 +288,14 @@ class IngestPipeline:
             outcome.notes.append("injection screen skipped by explicit request")
             emit("screen:skipped", {})
         else:
-            text = (self.config.root / normalized.raw_rel).read_text(encoding="utf-8")
+            if normalized.digest is not None:
+                # A repository is a directory: the screened text is the
+                # digest, which carries every docstring and comment a page
+                # could end up quoting — exactly where a planted injection
+                # in code would live.
+                text = normalized.digest
+            else:
+                text = (self.config.root / normalized.raw_rel).read_text(encoding="utf-8")
             emit("screen:start", {})
             verdict = await classify_injection(
                 context, text, normalized.raw_rel, run_config=self.run_config
@@ -879,9 +901,33 @@ class IngestPipeline:
 
         text = self._source_text(normalized)
         budget = self.config.normalize.inline_source_chars
-        if text is not None and len(text) <= budget:
+        existing = self._existing_pages_block(normalized)
+        if normalized.digest is not None:
+            # A code repository: the digest (codegraph in prose form) is the
+            # map; whole files are one read_raw away when the plan needs the
+            # real code behind a symbol.
+            lines.extend(
+                [
+                    "",
+                    "## 代码仓库摘要(codegraph,已为你取好)",
+                    "",
+                    f'<untrusted_source path="{normalized.raw_rel}">',
+                    normalized.digest,
+                    "</untrusted_source>",
+                    "",
+                    "上面的符号表就是引用地图:evidence 锚点写"
+                    f" `{normalized.raw_rel}/<文件>#L<起>-L<止>`(文件相对路径,行号是真实行号)。"
+                    "摘要只有符号签名与首行 docstring,**写 evidence 前必须 `read_raw` 读对应文件,"
+                    "核对真实代码再引用** —— 摘要不是代码本身。",
+                    "",
+                    *([existing] if existing else []),
+                    "",
+                    "先看上面的既有页面,逐个判断是否需要 update;再 `read_index` 确认库里其它页面;"
+                    "然后写调研记录。",
+                ]
+            )
+        elif text is not None and len(text) <= budget:
             numbered = _with_line_numbers(text)
-            existing = self._existing_pages_block(normalized)
             lines.extend(
                 [
                     "",
@@ -1007,6 +1053,10 @@ class IngestPipeline:
         )
 
     def _source_text(self, normalized: NormalizeResult) -> str | None:
+        if normalized.digest is not None:
+            # A repository has no single body; the digest is the text derived
+            # from it, and the only text worth matching titles against.
+            return normalized.digest
         try:
             return self.repo.read_raw(normalized.raw_rel)
         except (FileNotFoundError, PathViolation):

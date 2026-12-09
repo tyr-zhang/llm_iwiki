@@ -10,7 +10,17 @@ from __future__ import annotations
 import pytest
 
 from helpers import write_page
+from iwiki.agentlib.provider import (
+    FakeModelProvider,
+    fake_run_config,
+    json_turn,
+    text_turn,
+    tool_turn,
+)
 from iwiki.codegraph import CodeGraph, extract_codegraph, snapshot_repo
+from iwiki.context import AutoApproveGate
+from iwiki.normalize import locate_repo, normalize_repo
+from iwiki.pipelines.ingest import IngestPipeline
 
 PY_INIT = '"""Fixture package."""\n'
 PY_CORE = '''"""Core logic used by the CLI."""
@@ -219,3 +229,202 @@ def test_index_codegraph_replaces_previous_rows(repo, db):
     graph = db.code_graph("raw/code/replrepo")
     assert [n["name"] for n in graph["nodes"]] == ["only.py"]
     assert before > 1
+
+
+# --------------------------------------------------------------------------- #
+# normalize_repo: snapshot, manifest, digest, cache semantics
+# --------------------------------------------------------------------------- #
+
+
+def test_normalize_repo_snapshot_manifest_and_digest(tmp_path, config):
+    origin = _make_repo(tmp_path, name="cacherepo")
+    result, graph = normalize_repo(origin, config)
+
+    assert result.raw_rel == "raw/code/cacherepo"
+    assert result.record.media_type == "code"
+    assert result.record.category == "code"
+    assert result.cached is False
+    assert result.record.original_path == str(origin.resolve())
+
+    # The digest is the codegraph in prose: files, symbols with real lines,
+    # and the resolved import edges.
+    assert "pkg/core.py" in result.digest
+    assert "`Engine`:class(L9)" in result.digest
+    assert "pkg/core.py` → `pkg/util.py" in result.digest
+    assert len(graph.nodes) > 6
+
+    # Unchanged origin re-normalizes at zero cost, digest still rendered.
+    again, _ = normalize_repo(origin, config)
+    assert again.cached is True
+    assert again.digest is not None
+
+    # Changed content at the same origin: snapshot replaced, like a PDF.
+    (origin / "pkg" / "extra.py").write_text("x = 1\n", encoding="utf-8")
+    changed, _ = normalize_repo(origin, config)
+    assert changed.cached is False
+    assert (config.layout.raw / "code" / "cacherepo" / "pkg" / "extra.py").is_file()
+
+    # A different origin under the same snapshot name is refused without force.
+    other = _make_repo(tmp_path / "elsewhere", name="cacherepo")
+    with pytest.raises(FileExistsError):
+        normalize_repo(other, config)
+    forced, _ = normalize_repo(other, config, force=True)
+    assert forced.record.original_path == str(other.resolve())
+
+
+def test_locate_repo_needs_git_marker_or_code_files(tmp_path, config):
+    git_repo = _make_repo(tmp_path, name="marked")  # _make_repo already adds .git/
+    assert locate_repo(str(git_repo), config) == git_repo
+
+    bare_code = tmp_path / "barecode"
+    bare_code.mkdir()
+    (bare_code / "main.py").write_text("x = 1\n", encoding="utf-8")
+    assert locate_repo(str(bare_code), config) == bare_code
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "paper.pdf").write_bytes(b"%PDF fake")
+    assert locate_repo(str(docs), config) is None
+
+    assert locate_repo(str(tmp_path / "missing"), config) is None
+
+
+# --------------------------------------------------------------------------- #
+# Ingest wiring: a repository goes through the real pipeline
+# --------------------------------------------------------------------------- #
+
+REPO_RESEARCH = """## 调研记录
+
+读了 raw/code/fixture 的 codegraph 摘要,并用 read_raw 核对了 pkg/core.py 全文。
+
+- 该源是一个 Python 包:core.Engine 是核心执行器,util.helper 是共享助手,
+  依赖方向 core → util → base(codegraph import 边给出)。
+- 需要新建 source/fixture 与 entity/pkg-core。
+- 证据:Engine 定义于 pkg/core.py L9-L13;run 定义于 L16-L17。
+"""
+
+
+def _repo_plan(name="fixture"):
+    return {
+        "source_slug": f"source/{name}",
+        "source_title": name,
+        "source_summary": "一个用于测试的 Python 包。",
+        "entities": [
+            {
+                "slug": "entity/pkg-core",
+                "type": "entity",
+                "action": "create",
+                "rationale": "核心模块。",
+                "target_sections": [],
+                "evidence": [f"raw/code/{name}/pkg/core.py#L9-L13"],
+                "title": "pkg.core",
+                "merge_from": [],
+            }
+        ],
+        "concepts": [],
+        "syntheses": [],
+        "links": [{"src": f"source/{name}", "dst": "entity/pkg-core", "kind": "mentions"}],
+        "contradictions": [],
+        "needs_human": [],
+    }
+
+
+SOURCE_BODY = (
+    "一个用于测试的 Python 包:core 依赖 util,util 依赖 base。\n\n"
+    "## 核心内容\n\n"
+    "入口是 [[entity/pkg-core|pkg.core]] 的 Engine。\n"
+)
+ENTITY_BODY = (
+    "`pkg.core` 定义了 Engine 与 run。\n\n"
+    "## 职责\n\n"
+    "Engine 启动流水线(证据 pkg/core.py L9-L13,出自 [[source/fixture|fixture]])。\n"
+)
+
+
+def _repo_script(name="fixture"):
+    source_body = SOURCE_BODY.replace("source/fixture", f"source/{name}")
+    entity_body = ENTITY_BODY.replace("[[source/fixture|fixture]]", f"[[source/{name}|{name}]]")
+    plan = _repo_plan(name)
+    scripts = {
+        "hy4": [
+            tool_turn(("read_raw", {"path": "raw/code/fixture/pkg/core.py"})),
+            text_turn(REPO_RESEARCH),
+            json_turn(plan),
+        ]
+    }
+    routes = {
+        f"这一个页面:`source/{name}`": [
+            tool_turn(_repo_upsert(f"source/{name}", name, source_body, name=name)),
+            text_turn(f"source/{name}: 已写入。"),
+        ],
+        "这一个页面:`entity/pkg-core`": [
+            tool_turn(_repo_upsert("entity/pkg-core", "pkg.core", entity_body, name=name)),
+            text_turn("entity/pkg-core: 已写入。"),
+        ],
+    }
+    return scripts, routes
+
+
+def _repo_upsert(slug, title, body, name="fixture"):
+    return (
+        "upsert_page",
+        {
+            "slug": slug,
+            "title": title,
+            "body": body,
+            "sources": [f"raw/code/{name}/pkg/core.py#L9-L13"],
+            "reason": "测试写入",
+        },
+    )
+
+
+async def test_ingest_repo_end_to_end(config, seeded, db, tmp_path):
+    origin = _make_repo(tmp_path, name="fixture")
+    scripts, routes = _repo_script("fixture")
+    provider = FakeModelProvider(scripts, routes=routes)
+    pipeline = IngestPipeline(config, repo=seeded, db=db, run_config=fake_run_config(provider))
+
+    outcome = await pipeline.run(str(origin), approval=AutoApproveGate())
+
+    assert outcome.status == "merged", outcome.notes
+    assert set(outcome.created) == {"source/fixture", "entity/pkg-core"}
+
+    # The snapshot landed in L1 and the graph is indexed in the derived db.
+    assert (config.layout.raw / "code" / "fixture" / "pkg" / "core.py").is_file()
+    graph = db.code_graph("raw/code/fixture")
+    assert any(node["name"] == "Engine" for node in graph["nodes"])
+
+    # Code anchors are mechanically verified like any other source.
+    page = seeded.read_page("entity/pkg-core")
+    assert page.frontmatter.sources == ["raw/code/fixture/pkg/core.py#L9-L13"]
+
+    # The analyst's task carried the digest, not a file body.
+    task = pipeline._analyze_task(outcome_digest_stub(config, origin))
+    assert "代码仓库摘要" in task
+    assert "Engine" in task
+
+
+def outcome_digest_stub(config, origin):
+    """A NormalizeResult as the pipeline would hold it mid-run."""
+    from iwiki.normalize import normalize_repo
+
+    normalized, _ = normalize_repo(origin, config)
+    return normalized
+
+
+async def test_ingest_unchanged_repo_is_skipped(config, seeded, db, tmp_path):
+    origin = _make_repo(tmp_path, name="skiprepo")
+    scripts, routes = _repo_script("skiprepo")
+    first_provider = FakeModelProvider(scripts, routes=routes)
+    pipeline = IngestPipeline(
+        config, repo=seeded, db=db, run_config=fake_run_config(first_provider)
+    )
+    first = await pipeline.run(str(origin), approval=AutoApproveGate())
+    assert first.status == "merged", first.notes
+
+    empty = IngestPipeline(
+        config, repo=seeded, db=db, run_config=fake_run_config(FakeModelProvider({}, routes={}))
+    )
+    second = await empty.run(str(origin), approval=AutoApproveGate())
+    assert second.status == "skipped"
+    assert any("source unchanged since last ingest" in note for note in second.notes)
