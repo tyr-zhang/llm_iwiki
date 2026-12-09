@@ -50,6 +50,7 @@ __all__ = [
     "normalize_repo",
     "normalize_source",
     "normalize_url",
+    "snapshot_root_rel",
 ]
 
 SUPPORTED_SUFFIXES: frozenset[str] = frozenset(
@@ -368,6 +369,21 @@ def normalize_url(
     return NormalizeResult(record=record, markdown_path=raw_dir / f"{base}.md", cached=False)
 
 
+def snapshot_root_rel(origin: Path, *, name: str | None = None) -> str:
+    """The manifest key and anchor prefix a repository snapshot will occupy.
+
+    One derivation, shared by normalize and by every consumer that needs to
+    reason about a snapshot before it exists (the withdrawn-source gate, the
+    withdraw endpoints): the readable name, else ``repo-<hash8>`` of the
+    resolved path. Pure and deterministic — same origin, same key.
+    """
+    readable = slugify(name or origin.name, fallback="")
+    if readable:
+        return f"raw/code/{readable}"
+    digest = hashlib.sha256(str(origin).encode()).hexdigest()[:8]
+    return f"raw/code/repo-{digest}"
+
+
 def locate_repo(source: Path | str, config: IwikiConfig) -> Path | None:
     """The resolved path when *source* names a code-repository directory, else None.
 
@@ -423,9 +439,8 @@ def normalize_repo(
     if not path.is_dir():
         raise ConversionError(f"not a directory: {origin}")
 
-    readable = slugify(name or path.name, fallback="")
-    snapshot_name = readable or f"repo-{hashlib.sha256(str(path).encode()).hexdigest()[:8]}"
-    root_rel = f"raw/code/{snapshot_name}"
+    root_rel = snapshot_root_rel(path, name=name)
+    snapshot_name = root_rel.rsplit("/", 1)[-1]
     dest = config.layout.raw / "code" / snapshot_name
     repo = WikiRepo(config)
     existing = repo.read_manifest().get(root_rel)

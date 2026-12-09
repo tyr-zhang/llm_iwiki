@@ -819,6 +819,17 @@ class DerivedDB:
         with closing(self.conn.execute(sql, (raw_path,))) as cursor:
             return cursor.fetchall()
 
+    def pages_for_source_under(self, prefix: str) -> list[sqlite3.Row]:
+        """Every page citing any file under *prefix* — the repository twin."""
+        sql = """
+            SELECT s.slug, p.title, p.type, COUNT(*) AS anchors
+            FROM page_sources s JOIN pages p ON p.slug = s.slug
+            WHERE s.raw_path LIKE ? || '/%'
+            GROUP BY s.slug ORDER BY p.type, s.slug
+        """
+        with closing(self.conn.execute(sql, (prefix,))) as cursor:
+            return cursor.fetchall()
+
     def sole_sources(self, raw_path: str) -> list[sqlite3.Row]:
         """Pages whose *only* provenance is this source.
 
@@ -836,6 +847,28 @@ class DerivedDB:
             ORDER BY p.type, p.slug
         """
         with closing(self.conn.execute(sql, (raw_path, raw_path))) as cursor:
+            return cursor.fetchall()
+
+    def sole_sources_under(self, prefix: str) -> list[sqlite3.Row]:
+        """Pages whose only provenance lies under *prefix* (a snapshot root).
+
+        The repository twin of :meth:`sole_sources`: a code snapshot is one
+        manifest record covering every file beneath ``raw/code/<name>/``, so
+        withdrawal asks this question over the prefix, not per file.
+        """
+        sql = """
+            SELECT p.slug, p.title, p.type FROM pages p
+            WHERE EXISTS (
+                SELECT 1 FROM page_sources s
+                WHERE s.slug = p.slug AND s.raw_path LIKE ? || '/%'
+            )
+              AND NOT EXISTS (
+                SELECT 1 FROM page_sources s2
+                WHERE s2.slug = p.slug AND s2.raw_path NOT LIKE ? || '/%'
+              )
+            ORDER BY p.type, p.slug
+        """
+        with closing(self.conn.execute(sql, (prefix, prefix))) as cursor:
             return cursor.fetchall()
 
     def broken_anchors(self) -> list[sqlite3.Row]:

@@ -666,16 +666,44 @@ def create_app(
 
     @app.get("/api/sources")
     async def list_sources() -> dict[str, Any]:
-        """The source library: every raw source, its ingest state, and what it supports."""
+        """The source library: every raw source, its ingest state, and what it supports.
+
+        A code snapshot is one source, not one entry per file: every file
+        under an active snapshot root is folded into the root's entry, since
+        the manifest records (and citations treat) the repository as a unit.
+        """
         manifest = repo.read_manifest()
-        items = []
+        snapshot_roots = {
+            path
+            for path, record in manifest.items()
+            if record.get("media_type") == "code" and (config.root / path).is_dir()
+        }
+
+        def under_root(raw_path: str) -> str | None:
+            for root in snapshot_roots:
+                if raw_path.startswith(root + "/"):
+                    return root
+            return None
+
+        items: list[dict[str, Any]] = []
+        emitted_roots: set[str] = set()
         for raw_path in repo.raw_sources():
-            record = manifest.get(raw_path, {})
-            supported = [dict(row) for row in db.pages_for_source(raw_path)]
+            root = under_root(raw_path)
+            if root is not None:
+                if root in emitted_roots:
+                    continue
+                emitted_roots.add(root)
+                record = manifest.get(root, {})
+                supported = [dict(row) for row in db.pages_for_source_under(root)]
+                path, title = root, record.get("title") or root.rsplit("/", 1)[-1]
+            else:
+                record = manifest.get(raw_path, {})
+                supported = [dict(row) for row in db.pages_for_source(raw_path)]
+                path, title = raw_path, record.get("title") or Path(raw_path).stem
             items.append(
                 {
-                    "path": raw_path,
-                    "title": record.get("title") or Path(raw_path).stem,
+                    "path": path,
+                    "title": title,
                     "status": record.get("status", "untracked"),
                     "sha256": record.get("sha256", ""),
                     "ingested_at": record.get("ingested_at"),
@@ -686,18 +714,41 @@ def create_app(
             )
         return {"sources": items}
 
+    def _withdraw_target(raw_path: str) -> tuple[str, bool]:
+        """Resolve a withdraw target to (manifest_key, is_snapshot_root).
+
+        A code repository is withdrawn as one unit: the manifest record is the
+        snapshot root and the affected pages cite files *under* it. The files
+        themselves stay on disk in both cases — raw/ is human-owned and the
+        withdrawal is a status record, not a deletion.
+        """
+        if repo.raw_exists(raw_path):
+            return raw_path, False
+        manifest = repo.read_manifest()
+        if manifest.get(raw_path, {}).get("media_type") == "code" and (
+            config.root / raw_path
+        ).is_dir():
+            return raw_path, True
+        raise HTTPException(404, f"no such source: {raw_path}")
+
     @app.post("/api/sources/withdraw/preview")
     async def withdraw_preview(body: dict[str, str] = Body(...)) -> dict[str, Any]:
         """What withdrawing a source would change. Writes nothing."""
-        raw_path = body.get("path", "")
-        if not repo.raw_exists(raw_path):
-            raise HTTPException(404, f"no such source: {raw_path}")
-        sole = [dict(row) for row in db.sole_sources(raw_path)]
-        shared = [
-            dict(row)
-            for row in db.pages_for_source(raw_path)
-            if row["slug"] not in {page["slug"] for page in sole}
-        ]
+        raw_path, is_root = _withdraw_target(body.get("path", ""))
+        if is_root:
+            sole = [dict(row) for row in db.sole_sources_under(raw_path)]
+            shared = [
+                dict(row)
+                for row in db.pages_for_source_under(raw_path)
+                if row["slug"] not in {page["slug"] for page in sole}
+            ]
+        else:
+            sole = [dict(row) for row in db.sole_sources(raw_path)]
+            shared = [
+                dict(row)
+                for row in db.pages_for_source(raw_path)
+                if row["slug"] not in {page["slug"] for page in sole}
+            ]
         return {
             "path": raw_path,
             "sole_pages": sole,
@@ -716,16 +767,17 @@ def create_app(
         other support are never touched. The raw file itself is removed from
         the manifest's active set by a status record, not by deleting history.
         """
-        raw_path = str(body.get("path", ""))
+        raw_path, is_root = _withdraw_target(str(body.get("path", "")))
         action = str(body.get("action", "draft"))
         if action not in {"draft", "delete", "keep"}:
             raise HTTPException(400, f"unknown action: {action}")
-        if not repo.raw_exists(raw_path):
-            raise HTTPException(404, f"no such source: {raw_path}")
 
+        sole = (
+            db.sole_sources_under(raw_path) if is_root else db.sole_sources(raw_path)
+        )
         affected: list[str] = []
         with lock.held():
-            for row in db.sole_sources(raw_path):
+            for row in sole:
                 slug = row["slug"]
                 if action == "keep":
                     continue

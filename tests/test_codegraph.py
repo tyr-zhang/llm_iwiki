@@ -8,8 +8,9 @@ a test of the extractor must not itself depend on a parser behaving vaguely.
 from __future__ import annotations
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 
-from helpers import write_page
+from helpers import write_page, write_raw
 from iwiki.agentlib.provider import (
     FakeModelProvider,
     fake_run_config,
@@ -499,3 +500,67 @@ async def test_query_navigates_codegraph_and_cites_code(config, seeded, db, tmp_
     assert any(kind == "imports" for _, _, kind in kinds)
     children = db.code_children("raw/code/qrepo/pkg/core.py")
     assert {child["name"] for child in children} >= {"Engine", "Engine.start", "run"}
+
+
+# --------------------------------------------------------------------------- #
+# Withdrawal and the source library treat a snapshot as one unit
+# --------------------------------------------------------------------------- #
+
+async def test_repo_withdrawal_drafts_sole_pages_and_gates_reingest(config, seeded, db, tmp_path):
+    origin = _make_repo(tmp_path, name="wdrepo")
+    normalize_repo(origin, config)  # real flow: snapshot + manifest record
+    write_page(
+        seeded,
+        "source/wdrepo",
+        title="wdrepo",
+        body="只引用这个仓库。\n",
+        sources=["raw/code/wdrepo/pkg/core.py#L9-L13"],
+    )
+    write_page(
+        seeded,
+        "concept/shared-page",
+        title="共享页",
+        body="同时引用文件源和仓库。\n",
+        sources=["raw/code/wdrepo/pkg/core.py#L9-L13", "raw/docs/shared.md#L1"],
+    )
+    write_raw(seeded, "docs/shared.md", "共享支撑\n")
+    db.rebuild(seeded)
+
+    # The source library folds the snapshot's files into one entry.
+    from iwiki.web.app import create_app
+
+    app = create_app(config, cors=False)
+    app.state.repo = seeded
+    app.state.db = db
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as http:
+        library = (await http.get("/api/sources")).json()["sources"]
+        repo_entries = [entry for entry in library if entry["path"] == "raw/code/wdrepo"]
+        assert len(repo_entries) == 1
+        file_entries = [entry for entry in library if "/pkg/" in entry["path"]]
+        assert file_entries == []
+
+        preview = (
+            await http.post("/api/sources/withdraw/preview", json={"path": "raw/code/wdrepo"})
+        ).json()
+        assert {page["slug"] for page in preview["sole_pages"]} == {"source/wdrepo"}
+        assert {page["slug"] for page in preview["shared_pages"]} == {"concept/shared-page"}
+
+        withdrawn = (
+            await http.post("/api/sources/withdraw", json={"path": "raw/code/wdrepo"})
+        ).json()
+        assert withdrawn["affected"] == ["source/wdrepo"]
+
+    # The snapshot's files stay on disk — withdrawal is a status record.
+    assert (seeded.layout.raw / "code" / "wdrepo" / "pkg" / "core.py").is_file()
+    assert seeded.read_page("source/wdrepo").frontmatter.status == "draft"
+    assert seeded.read_page("concept/shared-page").frontmatter.status == "active"
+
+    # Re-ingest of the withdrawn repository is refused without --force.
+    scripts, routes = _repo_script("wdrepo")
+    pipeline = IngestPipeline(
+        config, repo=seeded, db=db,
+        run_config=fake_run_config(FakeModelProvider(scripts, routes=routes)),
+    )
+    outcome = await pipeline.run(str(origin), approval=AutoApproveGate())
+    assert outcome.status == "skipped"
+    assert any("withdrawn" in note for note in outcome.notes)

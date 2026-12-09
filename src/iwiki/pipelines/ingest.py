@@ -52,6 +52,7 @@ from iwiki.normalize import (
     normalize_repo,
     normalize_source,
     normalize_url,
+    snapshot_root_rel,
 )
 from iwiki.normalize.manifest import SourceRecord
 from iwiki.paths import PathViolation, relative_to_root
@@ -236,9 +237,18 @@ class IngestPipeline:
         # Read withdrawal *before* normalizing. Normalization appends a fresh
         # manifest record, and on some paths that record silently replaces the
         # withdrawn one, so checking afterwards makes the gate path-dependent.
+        # A repository is recorded under its snapshot root, not the origin
+        # path, so both keys are consulted.
         if not force and not is_url:
-            prior = self.repo.read_manifest().get(_relative_raw(source, self.config), {})
-            if prior.get("status") == "withdrawn":
+            manifest = self.repo.read_manifest()
+            keys = [_relative_raw(source, self.config)]
+            if (repo_path := locate_repo(source, self.config)) is not None:
+                keys.append(snapshot_root_rel(repo_path))
+            withdrawn_key = next(
+                (key for key in keys if manifest.get(key, {}).get("status") == "withdrawn"),
+                None,
+            )
+            if withdrawn_key is not None:
                 outcome.status = "skipped"
                 outcome.notes.append(
                     "source was withdrawn; re-ingest requires --force to bring it back"
